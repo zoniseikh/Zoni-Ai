@@ -827,6 +827,124 @@ export function deriveWakeWordErrorReason(params: {
   return 'Background wake-word service could not initialize microphone capture. Tap Retry Wake Word or check Battery/Microphone permissions.';
 }
 
+export type CoreReactorStatusTone =
+  | 'idle'
+  | 'listening'
+  | 'speaking'
+  | 'thinking'
+  | 'connecting'
+  | 'wake_listening'
+  | 'reconnecting'
+  | 'error';
+
+export interface CoreReactorStatusResult {
+  text: string;
+  tone: CoreReactorStatusTone;
+}
+
+/**
+ * Single source of truth for the central Arc Reactor status badge.
+ * Keeps web preview honest ("ZONI CORE STANDBY: TAP TO TALK" when no native bridge is active)
+ * while synchronizing Android APK display with ZoniForegroundService wake/background states
+ * without ever falsely claiming background listening before `commandMicrophoneReady` is true.
+ */
+export function deriveCoreReactorStatus(params: {
+  assistantState: 'idle' | 'listening' | 'speaking' | 'thinking' | 'connecting' | 'error';
+  isLiveActive: boolean;
+  activeName: string;
+  wakeWordStatus?: WakeWordStatusSnapshot | null;
+}): CoreReactorStatusResult {
+  const { assistantState, isLiveActive, activeName, wakeWordStatus } = params;
+
+  switch (assistantState) {
+    case 'listening':
+      return { text: `LISTENING TO ${activeName}...`, tone: 'listening' };
+    case 'speaking':
+      return { text: 'ZONI SPEAKING (VOICE LINK LIVE)', tone: 'speaking' };
+    case 'thinking':
+      return { text: 'COMPUTING WITH LOVE & INTELLIGENCE...', tone: 'thinking' };
+    case 'connecting':
+      return { text: 'SYNCHRONIZING GEMINI LIVE PROTOCOLS...', tone: 'connecting' };
+    case 'error':
+      return { text: 'SYSTEM NOTICE: READY FOR RETRY', tone: 'error' };
+    case 'idle':
+    default:
+      break;
+  }
+
+  if (isLiveActive) {
+    return { text: 'LIVE VOICE STREAM ARMED', tone: 'idle' };
+  }
+
+  if (wakeWordStatus) {
+    const commandMicReady =
+      wakeWordStatus.commandMicrophoneReady !== undefined
+        ? Boolean(wakeWordStatus.commandMicrophoneReady)
+        : Boolean(wakeWordStatus.backgroundCommandMode);
+    const phraseLabel = (
+      wakeWordStatus.activeDetectorPhrase ||
+      wakeWordStatus.wakePhrase ||
+      'Johnny'
+    )
+      .trim()
+      .toUpperCase();
+
+    if (commandMicReady) {
+      if (wakeWordStatus.voiceState === 'SPEAKING') {
+        return { text: 'BACKGROUND COMMAND: SPEAKING', tone: 'speaking' };
+      }
+      if (wakeWordStatus.voiceState === 'PROCESSING') {
+        return { text: 'BACKGROUND COMMAND: PROCESSING...', tone: 'thinking' };
+      }
+      if (wakeWordStatus.voiceState === 'RECONNECTING') {
+        return { text: 'BACKGROUND COMMAND: RECONNECTING...', tone: 'reconnecting' };
+      }
+      return { text: 'BACKGROUND COMMAND: LISTENING', tone: 'listening' };
+    }
+
+    if (
+      wakeWordStatus.diagnosticStage === 'GREETING_STARTED' ||
+      (wakeWordStatus.backgroundServiceRunning && wakeWordStatus.voiceState === 'SPEAKING')
+    ) {
+      return { text: 'WAKE GREETING: "হ্যাঁ, বলো।"', tone: 'speaking' };
+    }
+
+    if (
+      wakeWordStatus.backgroundServiceRunning &&
+      (wakeWordStatus.voiceState === 'WAKE_WORD_DETECTED' ||
+        wakeWordStatus.voiceState === 'ACTIVATING')
+    ) {
+      return { text: `WAKE DETECTED ("${phraseLabel}") — ACTIVATING...`, tone: 'connecting' };
+    }
+
+    if (
+      wakeWordStatus.backgroundServiceRunning &&
+      (wakeWordStatus.voiceState === 'CONNECTING' ||
+        wakeWordStatus.voiceState === 'CONNECTED' ||
+        wakeWordStatus.diagnosticStage === 'GEMINI_CONNECTING')
+    ) {
+      return { text: 'CONNECTING GEMINI LIVE (BACKGROUND)...', tone: 'connecting' };
+    }
+
+    if (wakeWordStatus.backgroundServiceRunning && wakeWordStatus.listening) {
+      return { text: `WAKE LISTENING ("${phraseLabel}") • TAP TO TALK`, tone: 'wake_listening' };
+    }
+
+    if (
+      wakeWordStatus.backgroundServiceRunning &&
+      wakeWordStatus.voiceState === 'RECONNECTING'
+    ) {
+      return { text: 'WAKE MICROPHONE RECOVERING...', tone: 'reconnecting' };
+    }
+
+    if (wakeWordStatus.voiceState === 'ERROR' || Boolean(wakeWordStatus.lastError?.trim())) {
+      return { text: 'WAKE SERVICE ERROR — CHECK SETTINGS', tone: 'error' };
+    }
+  }
+
+  return { text: 'ZONI CORE STANDBY: TAP TO TALK', tone: 'idle' };
+}
+
 /**
  * Pure TypeScript mirror of `RollingPcmRingBuffer` in `ZoniWakeWordEngine.kt`.
  * Maintains a rolling 2.0s 16kHz PCM buffer and slices strictly `[preRoll + utterance]`

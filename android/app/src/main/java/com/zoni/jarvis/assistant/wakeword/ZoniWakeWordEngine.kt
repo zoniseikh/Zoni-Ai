@@ -1112,8 +1112,7 @@ class ZoniWakeWordEngine(
     }
 
     private fun buildVerificationLocaleOrder(cfg: WakeWordConfig): List<String> {
-        val normPhrase = WakeWordMatcher.normalizeText(cfg.wakePhrase)
-        val isJohnnyDefault = normPhrase.isEmpty() || normPhrase == "johnny" || normPhrase == "জনি"
+        val isJohnnyDefault = WakeWordMatcher.isDefaultJohnnyConfig(cfg.wakePhrase)
         if (!isJohnnyDefault) {
             val hasBengaliChar = cfg.wakePhrase.any { it in '\u0980'..'\u09FF' }
             return if (hasBengaliChar) listOf("bn-BD", "en-US") else listOf("en-US", "bn-BD")

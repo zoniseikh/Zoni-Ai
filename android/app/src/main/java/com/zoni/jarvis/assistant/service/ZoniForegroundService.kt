@@ -238,6 +238,8 @@ class ZoniForegroundService : Service() {
                     BackgroundAssistantEvent.ForegroundVoiceStarted
                 )
                 backgroundMode = transition.nextMode
+                isBackgroundLifecycleActive = false
+                isForegroundVoicePaused = true
                 if (transition.shouldStopBackgroundLive) {
                     teardownBackgroundLiveAndAudio()
                 }
@@ -246,6 +248,8 @@ class ZoniForegroundService : Service() {
                 updateSnapshot(
                     listening = false,
                     backgroundCommandMode = false,
+                    commandMicrophoneReady = false,
+                    geminiConnected = false,
                     voiceState = if (reasonState == VoiceLifecycleState.IDLE) VoiceLifecycleState.ACTIVATING else reasonState,
                     lastError = ""
                 )
@@ -372,16 +376,21 @@ class ZoniForegroundService : Service() {
                 val statusText = intent?.getStringExtra(EXTRA_STATUS_TEXT)
                     ?: "Zoni AI Live Voice Link সক্রিয় আছে — কথা বলার জন্য প্রস্তুত"
                 backgroundMode = BackgroundAssistantMode.PAUSED_FOR_FOREGROUND_APP
+                isBackgroundLifecycleActive = false
+                isForegroundVoicePaused = true
                 teardownBackgroundLiveAndAudio()
                 wakeWordEngine?.pauseForConversation()
                 releaseWakeLock()
                 if (!promoteToMicrophoneForeground(statusText)) {
+                    isForegroundVoicePaused = false
                     return START_NOT_STICKY
                 }
                 updateSnapshot(
                     backgroundServiceRunning = true,
                     listening = false,
                     backgroundCommandMode = false,
+                    commandMicrophoneReady = false,
+                    geminiConnected = false,
                     voiceState = VoiceLifecycleState.LISTENING,
                     lastError = ""
                 )
@@ -402,6 +411,7 @@ class ZoniForegroundService : Service() {
         teardownBackgroundLiveAndAudio()
         backgroundMode = BackgroundAssistantMode.WAKE_WORD_LISTENING
         isBackgroundLifecycleActive = false
+        isForegroundVoicePaused = false
         acquirePartialWakeLock()
 
         logDiagnostic(
@@ -1519,6 +1529,7 @@ class ZoniForegroundService : Service() {
     private fun reportErrorAndStop(errorMessage: String) {
         backgroundMode = BackgroundAssistantMode.STOPPED
         isBackgroundLifecycleActive = false
+        isForegroundVoicePaused = false
         teardownBackgroundLiveAndAudio()
         wakeWordEngine?.stop()
         releaseWakeLock()
@@ -1545,6 +1556,7 @@ class ZoniForegroundService : Service() {
     private fun stopAllAndShutdown(disablePersistedPreference: Boolean) {
         backgroundMode = BackgroundAssistantMode.STOPPED
         isBackgroundLifecycleActive = false
+        isForegroundVoicePaused = false
         teardownBackgroundLiveAndAudio()
         wakeWordEngine?.stop()
         releaseWakeLock()
@@ -1619,6 +1631,7 @@ class ZoniForegroundService : Service() {
     override fun onDestroy() {
         backgroundMode = BackgroundAssistantMode.STOPPED
         isBackgroundLifecycleActive = false
+        isForegroundVoicePaused = false
         teardownBackgroundLiveAndAudio()
         voiceSpeaker?.release()
         voiceSpeaker = null
@@ -1679,6 +1692,9 @@ class ZoniForegroundService : Service() {
         @Volatile
         private var isBackgroundLifecycleActive: Boolean = false
 
+        @Volatile
+        private var isForegroundVoicePaused: Boolean = false
+
         private val _statusFlow = MutableStateFlow(WakeWordStatusSnapshot())
         val statusFlow: StateFlow<WakeWordStatusSnapshot> = _statusFlow.asStateFlow()
 
@@ -1687,6 +1703,9 @@ class ZoniForegroundService : Service() {
 
         fun isBackgroundCommandModeActive(): Boolean =
             isServiceRunning && (isBackgroundLifecycleActive || _statusFlow.value.commandMicrophoneReady)
+
+        fun isPausedForForegroundVoice(): Boolean =
+            isServiceRunning && isForegroundVoicePaused
 
         fun isWakeWordListeningActive(): Boolean =
             isServiceRunning &&

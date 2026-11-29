@@ -4874,35 +4874,40 @@ export default function App() {
     });
   }, [selectedAffectionName, activeLanguage, vitals.activeMode, vitals.selectedVoice, voiceMuted]);
 
+  const wasForegroundLiveActiveRef = useRef<boolean>(false);
+
   useEffect(() => {
+    const fgActiveNow = isLiveActive || isDisconnectingLive;
+    const fgJustEnded = wasForegroundLiveActiveRef.current && !fgActiveNow;
+    wasForegroundLiveActiveRef.current = fgActiveNow;
+
+    // Only notify native Android when foreground WebView voice is actively driving
+    // the session (or just transitioned to idle). Never echo native background wake/command
+    // states back into ZoniForegroundService.
+    if (!fgActiveNow && !fgJustEnded) {
+      return;
+    }
     if (voiceLifecycleState === 'ERROR' && !isLiveActive) {
       return;
     }
-    if (
-      (wakeWordStatus?.backgroundCommandMode ||
-        wakeWordStatus?.listening ||
-        wakeWordStatus?.voiceState === 'RECONNECTING') &&
-      !isLiveActive &&
-      (voiceLifecycleState === 'IDLE' ||
-        voiceLifecycleState === 'DISABLED' ||
-        voiceLifecycleState === 'WAKE_WORD_LISTENING' ||
-        voiceLifecycleState === 'RECONNECTING')
-    ) {
-      return;
-    }
-    notifyNativeVoiceSessionState(voiceLifecycleState);
-  }, [
-    voiceLifecycleState,
-    wakeWordStatus?.backgroundCommandMode,
-    wakeWordStatus?.listening,
-    wakeWordStatus?.voiceState,
-    isLiveActive,
-  ]);
+    notifyNativeVoiceSessionState(fgJustEnded ? 'IDLE' : voiceLifecycleState);
+  }, [voiceLifecycleState, isLiveActive, isDisconnectingLive]);
 
   useEffect(() => {
+    const applyNativeWakeSnapshot = (snap: WakeWordStatusSnapshot | null) => {
+      if (!snap) return;
+      setWakeWordStatus(snap);
+      if (snap.wakePhrase && snap.wakePhrase.trim()) {
+        setSavedWakePhrase(snap.wakePhrase.trim());
+      }
+      if (Array.isArray(snap.enabledAliases)) {
+        setEnabledWakeAliases(sanitizeWakeWordAliases(snap.enabledAliases));
+      }
+    };
+
     const syncNativeStatuses = () => {
       const ww = getNativeWakeWordStatus();
-      if (ww) setWakeWordStatus(ww);
+      applyNativeWakeSnapshot(ww);
       const cs = getNativeIncomingCallStatus();
       if (cs) setIncomingCallStatus(cs);
     };
@@ -4911,7 +4916,7 @@ export default function App() {
     const onWakeWordStatus = (ev: Event) => {
       const detail = (ev as CustomEvent<WakeWordStatusSnapshot>).detail;
       if (detail && typeof detail === 'object') {
-        setWakeWordStatus(detail);
+        applyNativeWakeSnapshot(detail);
       }
     };
 
@@ -5191,6 +5196,7 @@ export default function App() {
             userNickname={selectedAffectionName}
             isLiveActive={isLiveActive}
             latestTranscript={latestTranscript}
+            wakeWordStatus={wakeWordStatus}
             onReactorClick={handleReactorClick}
           />
         </div>

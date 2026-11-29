@@ -5,12 +5,14 @@ import {
   DEFAULT_WAKE_WORD_CONFIG,
   WAKE_RESPONSE_PHRASE_BN,
   decideAppLaunchWakeAction,
+  deriveCoreReactorStatus,
   deriveVoiceLifecycleState,
   deriveWakeWordErrorReason,
   deriveWakeWordSectionState,
   evaluateWakeWordCandidate,
   isStopCommandModePhrase,
   stripWakePhraseFromCommand,
+  type WakeWordStatusSnapshot,
 } from './voiceLifecycle.ts';
 
 test('WakeWordMatcher activates on Johnny / জনি and Hey Johnny / হে জনি primary and secondary aliases', () => {
@@ -466,6 +468,155 @@ test('Foreground Gemini WS errors never poison active on-device Wake Word state 
     bridgeConnected: true,
   });
   assert.ok(reason.includes('RECORD_AUDIO'));
+});
+
+test('deriveCoreReactorStatus keeps web preview honest and synchronizes Android native wake/background states', () => {
+  const baseNativeSnapshot: WakeWordStatusSnapshot = {
+    wakeWordEnabled: true,
+    backgroundServiceRunning: true,
+    listening: true,
+    wakePhrase: 'Johnny',
+    enabledAliases: ['johnny_en', 'johnny_bn', 'hey_johnny_en', 'hey_johnny_bn'],
+    activeDetectorPhrase: 'Johnny',
+    activeDetectorAliases: ['johnny_en', 'johnny_bn', 'hey_johnny_en', 'hey_johnny_bn'],
+    voiceState: 'WAKE_WORD_LISTENING' as const,
+    diagnosticStage: 'ACOUSTIC_LISTENING',
+    commandMicrophoneReady: false,
+    geminiConnected: false,
+    micPermissionGranted: true,
+    notificationPermissionGranted: true,
+    detectorEngine: 'on_device_two_stage_acoustic_gate',
+    recognitionMode: 'on_device_offline',
+    lastDetectedAtMs: 0,
+    lastConfidence: 0,
+    lastError: '',
+    backgroundCommandMode: false,
+  };
+
+  // 1. Web preview without native bridge honestly shows standby
+  const previewStandby = deriveCoreReactorStatus({
+    assistantState: 'idle',
+    isLiveActive: false,
+    activeName: 'BOSS',
+    wakeWordStatus: null,
+  });
+  assert.equal(previewStandby.text, 'ZONI CORE STANDBY: TAP TO TALK');
+  assert.equal(previewStandby.tone, 'idle');
+
+  // 2. Native Android wake-word listening syncs immediately
+  const wakeListening = deriveCoreReactorStatus({
+    assistantState: 'idle',
+    isLiveActive: false,
+    activeName: 'BOSS',
+    wakeWordStatus: baseNativeSnapshot,
+  });
+  assert.equal(wakeListening.text, 'WAKE LISTENING ("JOHNNY") • TAP TO TALK');
+  assert.equal(wakeListening.tone, 'wake_listening');
+
+  // 3. Bengali greeting stage
+  const greeting = deriveCoreReactorStatus({
+    assistantState: 'idle',
+    isLiveActive: false,
+    activeName: 'BOSS',
+    wakeWordStatus: {
+      ...baseNativeSnapshot,
+      listening: false,
+      voiceState: 'SPEAKING',
+      diagnosticStage: 'GREETING_STARTED',
+    },
+  });
+  assert.equal(greeting.text, 'WAKE GREETING: "হ্যাঁ, বলো।"');
+  assert.equal(greeting.tone, 'speaking');
+
+  // 4. Honest gating: connecting Gemini Live with commandMicrophoneReady=false NEVER claims BACKGROUND COMMAND: LISTENING
+  const connecting = deriveCoreReactorStatus({
+    assistantState: 'idle',
+    isLiveActive: false,
+    activeName: 'BOSS',
+    wakeWordStatus: {
+      ...baseNativeSnapshot,
+      listening: false,
+      backgroundCommandMode: true,
+      commandMicrophoneReady: false,
+      voiceState: 'CONNECTING',
+      diagnosticStage: 'GEMINI_CONNECTING',
+    },
+  });
+  assert.equal(connecting.text, 'CONNECTING GEMINI LIVE (BACKGROUND)...');
+  assert.equal(connecting.tone, 'connecting');
+
+  // 5. Active background command listening when commandMicrophoneReady=true
+  const bgListening = deriveCoreReactorStatus({
+    assistantState: 'idle',
+    isLiveActive: false,
+    activeName: 'BOSS',
+    wakeWordStatus: {
+      ...baseNativeSnapshot,
+      listening: false,
+      backgroundCommandMode: true,
+      commandMicrophoneReady: true,
+      geminiConnected: true,
+      voiceState: 'LISTENING',
+      diagnosticStage: 'COMMAND_MIC_STARTED',
+    },
+  });
+  assert.equal(bgListening.text, 'BACKGROUND COMMAND: LISTENING');
+  assert.equal(bgListening.tone, 'listening');
+
+  // 6. Active background command speaking
+  const bgSpeaking = deriveCoreReactorStatus({
+    assistantState: 'idle',
+    isLiveActive: false,
+    activeName: 'BOSS',
+    wakeWordStatus: {
+      ...baseNativeSnapshot,
+      listening: false,
+      backgroundCommandMode: true,
+      commandMicrophoneReady: true,
+      voiceState: 'SPEAKING',
+    },
+  });
+  assert.equal(bgSpeaking.text, 'BACKGROUND COMMAND: SPEAKING');
+  assert.equal(bgSpeaking.tone, 'speaking');
+
+  // 7. Reconnecting wake mic & error states
+  const recovering = deriveCoreReactorStatus({
+    assistantState: 'idle',
+    isLiveActive: false,
+    activeName: 'BOSS',
+    wakeWordStatus: {
+      ...baseNativeSnapshot,
+      listening: false,
+      voiceState: 'RECONNECTING',
+    },
+  });
+  assert.equal(recovering.text, 'WAKE MICROPHONE RECOVERING...');
+  assert.equal(recovering.tone, 'reconnecting');
+
+  const errorState = deriveCoreReactorStatus({
+    assistantState: 'idle',
+    isLiveActive: false,
+    activeName: 'BOSS',
+    wakeWordStatus: {
+      ...baseNativeSnapshot,
+      backgroundServiceRunning: false,
+      listening: false,
+      voiceState: 'ERROR',
+      lastError: 'RECORD_AUDIO missing',
+    },
+  });
+  assert.equal(errorState.text, 'WAKE SERVICE ERROR — CHECK SETTINGS');
+  assert.equal(errorState.tone, 'error');
+
+  // 8. Active foreground session takes visual priority over background standby
+  const foregroundListening = deriveCoreReactorStatus({
+    assistantState: 'listening',
+    isLiveActive: true,
+    activeName: 'JAAN',
+    wakeWordStatus: baseNativeSnapshot,
+  });
+  assert.equal(foregroundListening.text, 'LISTENING TO JAAN...');
+  assert.equal(foregroundListening.tone, 'listening');
 });
 
 

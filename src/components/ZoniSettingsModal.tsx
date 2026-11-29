@@ -1110,9 +1110,10 @@ export const ZoniSettingsModal: React.FC<ZoniSettingsModalProps> = ({
             </div>
 
             <p className="text-[10px] font-sans text-slate-400 leading-relaxed">
-              On-device wake word detection listens locally only for &ldquo;{wakeWordStatus?.wakePhrase || 'Zoni'}&rdquo; (জোনি)
-              with a persistent Android microphone notification and never streams ambient audio to Gemini until triggered.
-              On Android 12–14+, disable battery optimization for reliable background uptime.
+              On-device wake word detection listens locally only for &ldquo;{resolvedSavedPhrase}&rdquo;
+              (Johnny / জনি / Hey Johnny / হে জনি) with a persistent Android microphone notification and
+              never streams ambient audio to Gemini until triggered. On Android 12–14+, disable battery
+              optimization for reliable background uptime.
             </p>
           </section>
             );

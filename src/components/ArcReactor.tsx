@@ -1,7 +1,8 @@
 import React, { useEffect, useRef } from 'react';
 import { AssistantState, CompanionMode } from '../types';
 import { getAudioAnalyser } from '../utils/audio';
-import { Heart, Mic, Volume2, Sparkles, AlertCircle } from 'lucide-react';
+import { deriveCoreReactorStatus, type WakeWordStatusSnapshot } from '../utils/voiceLifecycle';
+import { Heart, Mic, Volume2, Sparkles, AlertCircle, Radio } from 'lucide-react';
 
 interface ArcReactorProps {
   state: AssistantState;
@@ -10,6 +11,7 @@ interface ArcReactorProps {
   selectedAffectionName: string;
   isLiveActive: boolean;
   latestTranscript: string;
+  wakeWordStatus?: WakeWordStatusSnapshot | null;
   onReactorClick: () => void;
 }
 
@@ -20,6 +22,7 @@ export const ArcReactor: React.FC<ArcReactorProps> = ({
   selectedAffectionName,
   isLiveActive,
   latestTranscript,
+  wakeWordStatus,
   onReactorClick,
 }) => {
   const activeName = (selectedAffectionName || userNickname || 'BOSS').toUpperCase();
@@ -124,40 +127,58 @@ export const ArcReactor: React.FC<ArcReactorProps> = ({
   };
 
   const getStatusBadge = () => {
-    switch (state) {
+    const resolved = deriveCoreReactorStatus({
+      assistantState: state,
+      isLiveActive,
+      activeName,
+      wakeWordStatus,
+    });
+    switch (resolved.tone) {
       case 'listening':
         return {
-          text: `LISTENING TO ${activeName}...`,
+          text: resolved.text,
           color: 'text-amber-400 border-amber-500/50 bg-amber-950/40 shadow-[0_0_15px_rgba(245,158,11,0.4)]',
           icon: <Mic className="w-3.5 h-3.5 animate-pulse text-amber-400" />,
         };
       case 'speaking':
         return {
-          text: 'ZONI SPEAKING (VOICE LINK LIVE)',
+          text: resolved.text,
           color: 'text-cyan-300 border-cyan-400/60 bg-cyan-950/40 shadow-[0_0_20px_rgba(6,182,212,0.5)]',
           icon: <Volume2 className="w-3.5 h-3.5 animate-bounce text-cyan-300" />,
         };
       case 'thinking':
         return {
-          text: 'COMPUTING WITH LOVE & INTELLIGENCE...',
+          text: resolved.text,
           color: 'text-pink-300 border-pink-500/60 bg-pink-950/40 shadow-[0_0_15px_rgba(236,72,153,0.4)]',
           icon: <Sparkles className="w-3.5 h-3.5 animate-spin text-pink-300" />,
         };
       case 'connecting':
         return {
-          text: 'SYNCHRONIZING GEMINI LIVE PROTOCOLS...',
+          text: resolved.text,
           color: 'text-blue-400 border-blue-500/50 bg-blue-950/40',
           icon: <Sparkles className="w-3.5 h-3.5 animate-spin text-blue-400" />,
         };
+      case 'wake_listening':
+        return {
+          text: resolved.text,
+          color: 'text-emerald-300 border-emerald-500/50 bg-emerald-950/35 shadow-[0_0_15px_rgba(16,185,129,0.3)]',
+          icon: <Radio className="w-3.5 h-3.5 animate-pulse text-emerald-400" />,
+        };
+      case 'reconnecting':
+        return {
+          text: resolved.text,
+          color: 'text-amber-300 border-amber-500/50 bg-amber-950/35',
+          icon: <Sparkles className="w-3.5 h-3.5 animate-spin text-amber-300" />,
+        };
       case 'error':
         return {
-          text: 'SYSTEM NOTICE: READY FOR RETRY',
+          text: resolved.text,
           color: 'text-rose-400 border-rose-500/50 bg-rose-950/40',
           icon: <AlertCircle className="w-3.5 h-3.5 text-rose-400" />,
         };
       default:
         return {
-          text: isLiveActive ? 'LIVE VOICE STREAM ARMED' : 'ZONI CORE STANDBY: TAP TO TALK',
+          text: resolved.text,
           color: 'text-cyan-400 border-cyan-500/30 bg-cyan-950/20',
           icon: <Heart className="w-3.5 h-3.5 text-pink-400 animate-pulse" />,
         };

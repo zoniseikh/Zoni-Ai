@@ -260,6 +260,7 @@ class MainActivity : ComponentActivity() {
                 val payload = JSONObject()
                     .put("wakePhrase", event.wakePhrase)
                     .put("matchedVariant", event.matchedVariant)
+                    .put("matchedAliasId", event.matchedAliasId)
                     .put("confidence", event.confidence.toDouble())
                     .put("remainingCommand", event.remainingCommand)
                     .put("detectedAtMs", event.detectedAtMs)
@@ -524,6 +525,7 @@ class MainActivity : ComponentActivity() {
     @androidx.compose.runtime.Composable
     private fun NativeComposeFallbackHud() {
         val uiState by viewModel.uiState.collectAsState()
+        val wakeWordSnap by ZoniForegroundService.statusFlow.collectAsState()
         var showSettings by remember { mutableStateOf(false) }
         var showHardwareHub by remember { mutableStateOf(false) }
         var showTranscript by remember { mutableStateOf(false) }
@@ -566,6 +568,7 @@ class MainActivity : ComponentActivity() {
                     isLiveActive = uiState.isLiveActive,
                     latestTranscript = uiState.latestTranscript,
                     audioAmplitude = uiState.audioAmplitude,
+                    wakeWordStatus = wakeWordSnap,
                     onReactorClick = {
                         if (!uiState.isLiveActive) {
                             triggerVoiceStartWithPermission()
@@ -696,7 +699,9 @@ class MainActivity : ComponentActivity() {
     private fun autoArmBackgroundWakeWord(isFreshAppLaunch: Boolean) {
         val hasMic = ZoniForegroundService.hasMicPermission(applicationContext)
         val snap = ZoniForegroundService.getCurrentStatusSnapshot(applicationContext)
-        val isForegroundVoice = !hasBundledReactDashboard() && viewModel.uiState.value.isLiveActive
+        val isForegroundVoice =
+            (!hasBundledReactDashboard() && viewModel.uiState.value.isLiveActive) ||
+                ZoniForegroundService.isPausedForForegroundVoice()
         val userStopped = !preferences.isWakeWordEnabledSync() && !preferences.isBackgroundListeningEnabledSync()
 
         val action = BackgroundCommandPolicy.decideAppLaunchWakeAction(

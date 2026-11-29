@@ -51,7 +51,11 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.zoni.jarvis.assistant.domain.AssistantState
 import com.zoni.jarvis.assistant.domain.CompanionMode
+import com.zoni.jarvis.assistant.service.BackgroundCommandPolicy
 import com.zoni.jarvis.assistant.ui.theme.ZoniColors
+import com.zoni.jarvis.assistant.wakeword.VoiceLifecycleState
+import com.zoni.jarvis.assistant.wakeword.WakeDiagnosticStage
+import com.zoni.jarvis.assistant.wakeword.WakeWordStatusSnapshot
 import kotlin.math.PI
 import kotlin.math.cos
 import kotlin.math.sin
@@ -65,7 +69,8 @@ fun ArcReactorView(
     latestTranscript: String,
     audioAmplitude: Float,
     onReactorClick: () -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    wakeWordStatus: WakeWordStatusSnapshot? = null
 ) {
     val infiniteTransition = rememberInfiniteTransition(label = "arc_reactor")
     val outerAngle by infiniteTransition.animateFloat(
@@ -289,12 +294,102 @@ fun ArcReactorView(
                 ZoniColors.Rose950.copy(alpha = 0.65f),
                 Icons.Default.ErrorOutline
             )
-            AssistantState.IDLE -> Quadruple(
-                if (isLiveActive) "LIVE VOICE STREAM ARMED" else "ZONI CORE STANDBY: TAP TO TALK",
-                ZoniColors.Cyan400,
-                ZoniColors.Cyan950.copy(alpha = 0.35f),
-                Icons.Default.Favorite
-            )
+            AssistantState.IDLE -> {
+                if (isLiveActive) {
+                    Quadruple(
+                        "LIVE VOICE STREAM ARMED",
+                        ZoniColors.Cyan400,
+                        ZoniColors.Cyan950.copy(alpha = 0.35f),
+                        Icons.Default.Favorite
+                    )
+                } else {
+                    val snap = wakeWordStatus
+                    val phraseLabel = (
+                        snap?.activeDetectorPhrase?.ifBlank { null }
+                            ?: snap?.wakePhrase?.ifBlank { null }
+                            ?: "Johnny"
+                        ).trim().uppercase()
+                    val commandMicReady = snap != null && snap.commandMicrophoneReady
+                    when {
+                        commandMicReady && snap.voiceState == VoiceLifecycleState.SPEAKING -> Quadruple(
+                            "BACKGROUND COMMAND: SPEAKING",
+                            ZoniColors.Cyan300,
+                            ZoniColors.Cyan950.copy(alpha = 0.7f),
+                            Icons.AutoMirrored.Filled.VolumeUp
+                        )
+                        commandMicReady && snap.voiceState == VoiceLifecycleState.PROCESSING -> Quadruple(
+                            "BACKGROUND COMMAND: PROCESSING...",
+                            ZoniColors.Pink300,
+                            ZoniColors.Pink950.copy(alpha = 0.65f),
+                            Icons.Default.AutoAwesome
+                        )
+                        commandMicReady && snap.voiceState == VoiceLifecycleState.RECONNECTING -> Quadruple(
+                            "BACKGROUND COMMAND: RECONNECTING...",
+                            ZoniColors.Amber400,
+                            ZoniColors.Amber950.copy(alpha = 0.55f),
+                            Icons.Default.AutoAwesome
+                        )
+                        commandMicReady -> Quadruple(
+                            "BACKGROUND COMMAND: LISTENING",
+                            ZoniColors.Amber400,
+                            ZoniColors.Amber950.copy(alpha = 0.65f),
+                            Icons.Default.Mic
+                        )
+                        snap != null && (
+                            snap.diagnosticStage == WakeDiagnosticStage.GREETING_STARTED.name ||
+                                (snap.backgroundServiceRunning && snap.voiceState == VoiceLifecycleState.SPEAKING)
+                            ) -> Quadruple(
+                            "WAKE GREETING: \"${BackgroundCommandPolicy.WAKE_RESPONSE_PHRASE}\"",
+                            ZoniColors.Cyan300,
+                            ZoniColors.Cyan950.copy(alpha = 0.7f),
+                            Icons.AutoMirrored.Filled.VolumeUp
+                        )
+                        snap != null && snap.backgroundServiceRunning && (
+                            snap.voiceState == VoiceLifecycleState.WAKE_WORD_DETECTED ||
+                                snap.voiceState == VoiceLifecycleState.ACTIVATING
+                            ) -> Quadruple(
+                            "WAKE DETECTED (\"$phraseLabel\") — ACTIVATING...",
+                            ZoniColors.Cyan300,
+                            ZoniColors.Cyan950.copy(alpha = 0.55f),
+                            Icons.Default.AutoAwesome
+                        )
+                        snap != null && snap.backgroundServiceRunning && (
+                            snap.voiceState == VoiceLifecycleState.CONNECTING ||
+                                snap.voiceState == VoiceLifecycleState.CONNECTED ||
+                                snap.diagnosticStage == WakeDiagnosticStage.GEMINI_CONNECTING.name
+                            ) -> Quadruple(
+                            "CONNECTING GEMINI LIVE (BACKGROUND)...",
+                            ZoniColors.Cyan300,
+                            ZoniColors.Cyan950.copy(alpha = 0.5f),
+                            Icons.Default.AutoAwesome
+                        )
+                        snap != null && snap.backgroundServiceRunning && snap.listening -> Quadruple(
+                            "WAKE LISTENING (\"$phraseLabel\") • TAP TO TALK",
+                            ZoniColors.Emerald300,
+                            ZoniColors.Emerald950.copy(alpha = 0.55f),
+                            Icons.Default.Mic
+                        )
+                        snap != null && snap.backgroundServiceRunning && snap.voiceState == VoiceLifecycleState.RECONNECTING -> Quadruple(
+                            "WAKE MICROPHONE RECOVERING...",
+                            ZoniColors.Amber400,
+                            ZoniColors.Amber950.copy(alpha = 0.55f),
+                            Icons.Default.AutoAwesome
+                        )
+                        snap != null && (snap.voiceState == VoiceLifecycleState.ERROR || snap.lastError.isNotBlank()) -> Quadruple(
+                            "WAKE SERVICE ERROR — CHECK SETTINGS",
+                            ZoniColors.Rose400,
+                            ZoniColors.Rose950.copy(alpha = 0.65f),
+                            Icons.Default.ErrorOutline
+                        )
+                        else -> Quadruple(
+                            "ZONI CORE STANDBY: TAP TO TALK",
+                            ZoniColors.Cyan400,
+                            ZoniColors.Cyan950.copy(alpha = 0.35f),
+                            Icons.Default.Favorite
+                        )
+                    }
+                }
+            }
         }
 
         Surface(
