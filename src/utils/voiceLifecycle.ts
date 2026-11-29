@@ -474,7 +474,8 @@ export function normalizeVoiceLifecycleState(raw: string | undefined | null): Vo
 
 /**
  * Derives the honest unified 13-state VoiceLifecycleState from actual runtime signals.
- * Never returns CONNECTED unless the live WebSocket is truly connected.
+ * Never returns CONNECTED unless the live WebSocket is truly connected, and never lets
+ * a passive foreground WebSocket error mask an actively listening native background wake-word service.
  */
 export function deriveVoiceLifecycleState(params: {
   wsStatus: 'disconnected' | 'connecting' | 'connected' | 'reconnecting' | 'error';
@@ -486,10 +487,10 @@ export function deriveVoiceLifecycleState(params: {
   const { wsStatus, assistantState, isLiveActive, isDisconnecting, wakeWordStatus } = params;
 
   if (isDisconnecting) return 'DISCONNECTING';
-  if (assistantState === 'error' || wsStatus === 'error') return 'ERROR';
-  if (wsStatus === 'reconnecting') return 'RECONNECTING';
 
   if (isLiveActive) {
+    if (assistantState === 'error' || wsStatus === 'error') return 'ERROR';
+    if (wsStatus === 'reconnecting') return 'RECONNECTING';
     if (wsStatus !== 'connected') {
       return 'CONNECTING';
     }
@@ -497,10 +498,6 @@ export function deriveVoiceLifecycleState(params: {
     if (assistantState === 'thinking') return 'PROCESSING';
     if (assistantState === 'listening') return 'LISTENING';
     return 'CONNECTED';
-  }
-
-  if (assistantState === 'connecting' || wsStatus === 'connecting') {
-    return 'CONNECTING';
   }
 
   if (wakeWordStatus) {
@@ -522,6 +519,22 @@ export function deriveVoiceLifecycleState(params: {
     if (wakeWordStatus.wakeWordEnabled && wakeWordStatus.listening) {
       return 'WAKE_WORD_LISTENING';
     }
+    if (wakeWordStatus.backgroundServiceRunning && wakeWordStatus.voiceState === 'RECONNECTING') {
+      return 'RECONNECTING';
+    }
+  }
+
+  if (assistantState === 'error' || wsStatus === 'error') return 'ERROR';
+  if (wsStatus === 'reconnecting') return 'RECONNECTING';
+
+  if (assistantState === 'connecting' || wsStatus === 'connecting') {
+    return 'CONNECTING';
+  }
+
+  if (wakeWordStatus) {
+    if (wakeWordStatus.voiceState === 'ERROR') {
+      return 'ERROR';
+    }
     if (!wakeWordStatus.wakeWordEnabled && wsStatus === 'disconnected') {
       return 'DISABLED';
     }
@@ -529,6 +542,92 @@ export function deriveVoiceLifecycleState(params: {
 
   if (wsStatus === 'connected') return 'CONNECTED';
   return 'IDLE';
+}
+
+export type WakeWordSectionBadgeState = VoiceLifecycleState | 'PAUSED' | 'APK ONLY';
+
+/**
+ * Derives the dedicated status badge for Settings Section 4:
+ * "4. On-Device Wake Word & Background Service (\"Zoni\")".
+ *
+ * Isolates on-device wake-word & foreground service health from foreground Gemini WebSocket
+ * errors so Section 4 only shows ERROR when the wake-word / background service itself has an error.
+ */
+export function deriveWakeWordSectionState(params: {
+  wakeWordStatus?: WakeWordStatusSnapshot | null;
+  isLiveActive: boolean;
+  bridgeConnected: boolean;
+}): WakeWordSectionBadgeState {
+  const { wakeWordStatus, isLiveActive, bridgeConnected } = params;
+
+  if (!wakeWordStatus) {
+    return bridgeConnected ? 'IDLE' : 'APK ONLY';
+  }
+
+  if (wakeWordStatus.backgroundCommandMode) {
+    if (
+      wakeWordStatus.voiceState === 'SPEAKING' ||
+      wakeWordStatus.voiceState === 'LISTENING' ||
+      wakeWordStatus.voiceState === 'PROCESSING' ||
+      wakeWordStatus.voiceState === 'CONNECTING' ||
+      wakeWordStatus.voiceState === 'ACTIVATING' ||
+      wakeWordStatus.voiceState === 'WAKE_WORD_DETECTED'
+    ) {
+      return wakeWordStatus.voiceState;
+    }
+    return 'LISTENING';
+  }
+
+  if (wakeWordStatus.listening) {
+    return 'WAKE_WORD_LISTENING';
+  }
+
+  if (isLiveActive) {
+    return 'PAUSED';
+  }
+
+  if (wakeWordStatus.voiceState === 'RECONNECTING') {
+    return 'RECONNECTING';
+  }
+
+  if (wakeWordStatus.voiceState === 'ERROR' || Boolean(wakeWordStatus.lastError?.trim())) {
+    return 'ERROR';
+  }
+
+  if (!wakeWordStatus.wakeWordEnabled && !wakeWordStatus.backgroundServiceRunning) {
+    return 'DISABLED';
+  }
+
+  return wakeWordStatus.voiceState || 'IDLE';
+}
+
+/**
+ * Returns a concrete, user-actionable diagnostic message whenever Settings Section 4
+ * is in ERROR or RECONNECTING state (never leaves ERROR unexplained).
+ */
+export function deriveWakeWordErrorReason(params: {
+  wakeWordStatus?: WakeWordStatusSnapshot | null;
+  sectionState: WakeWordSectionBadgeState;
+  bridgeConnected: boolean;
+}): string {
+  const { wakeWordStatus, sectionState, bridgeConnected } = params;
+  const explicitError = wakeWordStatus?.lastError?.trim() || '';
+  if (explicitError) return explicitError;
+
+  if (sectionState !== 'ERROR' && sectionState !== 'RECONNECTING') {
+    return '';
+  }
+
+  if (!bridgeConnected) {
+    return 'On-device 24-hour wake word requires the installed ZONI Android APK.';
+  }
+  if (wakeWordStatus && !wakeWordStatus.micPermissionGranted) {
+    return 'Microphone permission (RECORD_AUDIO) is required before on-device wake word can listen.';
+  }
+  if (sectionState === 'RECONNECTING') {
+    return 'Microphone is temporarily busy — ZONI is automatically retrying on-device wake-word capture.';
+  }
+  return 'Background wake-word service could not initialize microphone capture. Tap Retry Wake Word or check Battery/Microphone permissions.';
 }
 
 /**

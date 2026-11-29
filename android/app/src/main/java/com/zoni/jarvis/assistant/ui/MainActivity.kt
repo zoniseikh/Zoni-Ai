@@ -99,6 +99,7 @@ class MainActivity : ComponentActivity() {
     private var lastDispatchedWakeEventAtMs: Long = 0L
     private var webViewReloadEpoch = mutableIntStateOf(0)
     private var startupMicPermissionRequested: Boolean = false
+    private var pendingFreshLaunchAutoArm: Boolean = false
 
     private val micPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
@@ -119,7 +120,9 @@ class MainActivity : ComponentActivity() {
                 preferences.setBackgroundListeningEnabledSync(true)
             } else if (!hasWebDashboard) {
                 viewModel.startLiveVoice()
-            } else if (!ZoniForegroundService.isServiceRunning) {
+            } else if (!ZoniForegroundService.isWakeWordListeningActive() &&
+                !ZoniForegroundService.isBackgroundCommandModeActive()
+            ) {
                 ZoniForegroundService.startWakeWordListening(applicationContext)
             }
         }
@@ -137,7 +140,8 @@ class MainActivity : ComponentActivity() {
             viewModel.refreshSystemStatus()
         }
         if (ZoniForegroundService.hasMicPermission(applicationContext) &&
-            !ZoniForegroundService.isServiceRunning &&
+            !ZoniForegroundService.isWakeWordListeningActive() &&
+            !ZoniForegroundService.isBackgroundCommandModeActive() &&
             pendingWebPermissionRequest == null
         ) {
             ZoniForegroundService.startWakeWordListening(applicationContext)
@@ -218,9 +222,7 @@ class MainActivity : ComponentActivity() {
         })
 
         handleLaunchIntent(intent)
-        if (!isManualAssistIntent(intent)) {
-            autoArmBackgroundWakeWord(isFreshAppLaunch = true)
-        }
+        pendingFreshLaunchAutoArm = !isManualAssistIntent(intent)
 
         val useBundledOriginalDashboard = hasBundledReactDashboard()
 
@@ -637,7 +639,11 @@ class MainActivity : ComponentActivity() {
         setIntent(intent)
         handleLaunchIntent(intent)
         if (intent.action == Intent.ACTION_MAIN && !isManualAssistIntent(intent)) {
-            autoArmBackgroundWakeWord(isFreshAppLaunch = true)
+            if (isActivityInForeground) {
+                autoArmBackgroundWakeWord(isFreshAppLaunch = true)
+            } else {
+                pendingFreshLaunchAutoArm = true
+            }
         }
     }
 
@@ -648,7 +654,9 @@ class MainActivity : ComponentActivity() {
         if (!hasBundledReactDashboard()) {
             viewModel.refreshSystemStatus()
         }
-        autoArmBackgroundWakeWord(isFreshAppLaunch = false)
+        val isFreshLaunch = pendingFreshLaunchAutoArm
+        pendingFreshLaunchAutoArm = false
+        autoArmBackgroundWakeWord(isFreshAppLaunch = isFreshLaunch)
         simCallManager.startCallStateMonitoring { callJson ->
             dispatchNativeEvent("zoni:call-state-changed", callJson)
         }

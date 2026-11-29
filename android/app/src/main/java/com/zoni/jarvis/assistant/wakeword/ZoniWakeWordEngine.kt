@@ -673,9 +673,16 @@ class ZoniWakeWordEngine(
     private val preRollBuffer = RollingPcmRingBuffer(capacitySamples = PRE_ROLL_SAMPLES)
     private var onDetectedCallback: ((WakeWordDetectionEvent) -> Unit)? = null
     private var onErrorCallback: ((String) -> Unit)? = null
+    private var onStateChangedCallback: ((listening: Boolean, recovering: Boolean, detail: String) -> Unit)? = null
 
     private val _isListening = MutableStateFlow(false)
     val isListening: StateFlow<Boolean> = _isListening.asStateFlow()
+
+    fun setStateChangeListener(
+        listener: ((listening: Boolean, recovering: Boolean, detail: String) -> Unit)?
+    ) {
+        onStateChangedCallback = listener
+    }
 
     override fun start(
         config: WakeWordConfig,
@@ -758,24 +765,67 @@ class ZoniWakeWordEngine(
         return WakeWordLifecycleGuard.isTelecomAudioModeBusy(mode)
     }
 
-    private fun scheduleMicRecovery(reason: String) {
-        if (!isRunning || isPausedForConversation || isVerifyingPhrase) return
+    private fun scheduleMicRecovery(reason: String): Boolean {
+        if (!isRunning || isPausedForConversation || isVerifyingPhrase) return false
         recoveryJob?.cancel()
         val attempt = (++consecutiveRecoveryAttempts).coerceAtMost(MAX_MIC_RECOVERY_ATTEMPTS + 1)
         if (attempt > MAX_MIC_RECOVERY_ATTEMPTS) {
             Log.w(TAG, "Wake-word mic recovery exhausted after $MAX_MIC_RECOVERY_ATTEMPTS attempts: $reason")
             _isListening.value = false
+            onStateChangedCallback?.invoke(false, false, reason)
             onErrorCallback?.invoke(reason)
-            return
+            return false
         }
         val backoffMs = WakeWordLifecycleGuard.computeMicRecoveryBackoffMs(attempt)
         Log.i(TAG, "Scheduling wake-word mic recovery #$attempt in ${backoffMs}ms ($reason)")
+        _isListening.value = false
+        onStateChangedCallback?.invoke(false, true, reason)
         recoveryJob = scope.launch {
             delay(backoffMs)
             if (isRunning && !isPausedForConversation && !isVerifyingPhrase) {
                 startAcousticGateLoop()
             }
         }
+        return true
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun createBestAudioRecord(bufferBytes: Int): Pair<AudioRecord?, String> {
+        val sources = intArrayOf(
+            MediaRecorder.AudioSource.VOICE_RECOGNITION,
+            MediaRecorder.AudioSource.MIC,
+            MediaRecorder.AudioSource.DEFAULT
+        )
+        var lastReason = "Microphone hardware is busy or preempted by another app."
+        for (source in sources) {
+            val candidate = try {
+                AudioRecord(
+                    source,
+                    SAMPLE_RATE,
+                    AudioFormat.CHANNEL_IN_MONO,
+                    AudioFormat.ENCODING_PCM_16BIT,
+                    bufferBytes
+                )
+            } catch (e: Exception) {
+                lastReason = "AudioRecord source=$source failed: ${e.message ?: e.javaClass.simpleName}"
+                Log.w(TAG, lastReason)
+                null
+            }
+            if (candidate != null) {
+                if (candidate.state == AudioRecord.STATE_INITIALIZED) {
+                    if (source != MediaRecorder.AudioSource.VOICE_RECOGNITION) {
+                        Log.i(TAG, "Wake-word AudioRecord initialized via fallback AudioSource=$source")
+                    }
+                    return candidate to ""
+                }
+                lastReason = "AudioRecord source=$source not initialized (hardware busy or restricted)."
+                try {
+                    candidate.release()
+                } catch (_: Exception) {
+                }
+            }
+        }
+        return null to lastReason
     }
 
     @SuppressLint("MissingPermission")
@@ -788,6 +838,7 @@ class ZoniWakeWordEngine(
 
         if (isPhoneCallActive()) {
             _isListening.value = false
+            onStateChangedCallback?.invoke(false, true, "Paused during active phone call — will resume automatically.")
             recoveryJob = scope.launch {
                 while (isActive && isRunning && !isPausedForConversation && isPhoneCallActive()) {
                     delay(1500L)
@@ -806,29 +857,16 @@ class ZoniWakeWordEngine(
             AudioFormat.ENCODING_PCM_16BIT
         )
         if (minBuf <= 0) {
-            onErrorCallback?.invoke("AudioRecord buffer initialization failed on this device.")
+            val err = "AudioRecord buffer initialization failed on this device (minBuf=$minBuf)."
+            onStateChangedCallback?.invoke(false, false, err)
+            onErrorCallback?.invoke(err)
             return false
         }
 
         val bufferBytes = max(minBuf * 2, FRAME_SAMPLES * 4)
-        val recorder = try {
-            AudioRecord(
-                MediaRecorder.AudioSource.VOICE_RECOGNITION,
-                SAMPLE_RATE,
-                AudioFormat.CHANNEL_IN_MONO,
-                AudioFormat.ENCODING_PCM_16BIT,
-                bufferBytes
-            )
-        } catch (e: Exception) {
-            Log.e(TAG, "Failed to create AudioRecord for wake-word gate", e)
-            scheduleMicRecovery("Unable to initialize microphone for wake-word listening: ${e.message}")
-            return false
-        }
-
-        if (recorder.state != AudioRecord.STATE_INITIALIZED) {
-            try { recorder.release() } catch (_: Exception) {}
-            scheduleMicRecovery("Microphone hardware is busy or preempted by another app.")
-            return false
+        val (recorder, initError) = createBestAudioRecord(bufferBytes)
+        if (recorder == null) {
+            return scheduleMicRecovery(initError.ifBlank { "Microphone hardware is busy or preempted by another app." })
         }
 
         audioRecord = recorder
@@ -836,6 +874,7 @@ class ZoniWakeWordEngine(
             recorder.startRecording()
             consecutiveRecoveryAttempts = 0
             _isListening.value = true
+            onStateChangedCallback?.invoke(true, false, "")
             preRollBuffer.clear()
             val gate = AcousticWakeGate(config = config, sampleRateHz = SAMPLE_RATE)
             val supportsAudioSourcePipe = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU
@@ -941,8 +980,7 @@ class ZoniWakeWordEngine(
         } catch (e: Exception) {
             Log.e(TAG, "Failed to start AudioRecord recording", e)
             stopAcousticRecorderOnly()
-            scheduleMicRecovery("Microphone capture interrupted: ${e.message}")
-            false
+            scheduleMicRecovery("Microphone capture interrupted: ${e.message ?: e.javaClass.simpleName}")
         }
     }
 

@@ -131,7 +131,33 @@ class ZoniForegroundService : Service() {
             speakerProfileProvider = {
                 preferences.getSpeakerVoiceprintSync() to preferences.getSpeakerVerificationConfigSync()
             }
-        )
+        ).also { engine ->
+            engine.setStateChangeListener { listening, recovering, detail ->
+                if (backgroundMode != BackgroundAssistantMode.WAKE_WORD_LISTENING) return@setStateChangeListener
+                if (listening) {
+                    val phrase = _statusFlow.value.wakePhrase.ifBlank { preferences.getWakePhraseSync() }
+                    updateSnapshot(
+                        wakeWordEnabled = true,
+                        backgroundServiceRunning = true,
+                        listening = true,
+                        backgroundCommandMode = false,
+                        wakePhrase = phrase,
+                        voiceState = VoiceLifecycleState.WAKE_WORD_LISTENING,
+                        lastError = ""
+                    )
+                    updateNotificationIfForeground("Zoni AI Wake Word সক্রিয় — \"$phrase\" বলুন (অন-ডিভাইস শুনছে)")
+                } else if (recovering) {
+                    updateSnapshot(
+                        wakeWordEnabled = true,
+                        backgroundServiceRunning = true,
+                        listening = false,
+                        backgroundCommandMode = false,
+                        voiceState = VoiceLifecycleState.RECONNECTING,
+                        lastError = detail
+                    )
+                }
+            }
+        }
 
         voiceSpeaker = BackgroundVoiceSpeaker(applicationContext).also { it.warmUp() }
 
@@ -236,10 +262,14 @@ class ZoniForegroundService : Service() {
 
             ACTION_UPDATE_VOICE_STATE -> {
                 val newState = VoiceLifecycleState.fromString(intent?.getStringExtra(EXTRA_VOICE_STATE))
-                // Never allow passive WebView IDLE/DISABLED updates to overwrite active native background listening or command mode
-                val isWakeListening = backgroundMode == BackgroundAssistantMode.WAKE_WORD_LISTENING && _statusFlow.value.listening
-                if ((isInBackgroundCommandLifecycle() || isWakeListening) &&
-                    (newState == VoiceLifecycleState.IDLE || newState == VoiceLifecycleState.DISABLED)
+                // Never allow passive WebView IDLE/DISABLED/ERROR updates (e.g. Gemini WS errors)
+                // to overwrite active native wake-word listening, recovery, or background command mode.
+                val isWakeArmedOrListening = backgroundMode == BackgroundAssistantMode.WAKE_WORD_LISTENING &&
+                    (_statusFlow.value.listening || _statusFlow.value.voiceState == VoiceLifecycleState.RECONNECTING)
+                if ((isInBackgroundCommandLifecycle() || isWakeArmedOrListening) &&
+                    (newState == VoiceLifecycleState.IDLE ||
+                        newState == VoiceLifecycleState.DISABLED ||
+                        newState == VoiceLifecycleState.ERROR)
                 ) {
                     return START_STICKY
                 }
@@ -340,24 +370,44 @@ class ZoniForegroundService : Service() {
         ) ?: false
 
         if (started) {
-            updateSnapshot(
-                wakeWordEnabled = true,
-                backgroundServiceRunning = true,
-                listening = true,
-                backgroundCommandMode = false,
-                wakePhrase = phrase,
-                voiceState = VoiceLifecycleState.WAKE_WORD_LISTENING,
-                lastError = ""
-            )
-            updateNotificationIfForeground("Zoni AI Wake Word সক্রিয় — \"$phrase\" বলুন (অন-ডিভাইস শুনছে)")
+            val activelyListening = wakeWordEngine?.isListening?.value == true
+            if (activelyListening) {
+                updateSnapshot(
+                    wakeWordEnabled = true,
+                    backgroundServiceRunning = true,
+                    listening = true,
+                    backgroundCommandMode = false,
+                    wakePhrase = phrase,
+                    voiceState = VoiceLifecycleState.WAKE_WORD_LISTENING,
+                    lastError = ""
+                )
+                updateNotificationIfForeground("Zoni AI Wake Word সক্রিয় — \"$phrase\" বলুন (অন-ডিভাইস শুনছে)")
+            } else {
+                // Recovery loop (e.g. mic transiently busy or active phone call) is scheduled; stay armed in RECONNECTING
+                updateSnapshot(
+                    wakeWordEnabled = true,
+                    backgroundServiceRunning = true,
+                    listening = false,
+                    backgroundCommandMode = false,
+                    wakePhrase = phrase,
+                    voiceState = VoiceLifecycleState.RECONNECTING,
+                    lastError = _statusFlow.value.lastError.ifBlank {
+                        "Waiting for microphone hardware to become available..."
+                    }
+                )
+            }
         } else {
             backgroundMode = BackgroundAssistantMode.STOPPED
             releaseWakeLock()
+            val reason = _statusFlow.value.lastError.ifBlank {
+                "Could not initialize on-device microphone detector for \"$phrase\". Tap Retry or grant Microphone permission."
+            }
             updateSnapshot(
                 backgroundServiceRunning = true,
                 listening = false,
                 backgroundCommandMode = false,
-                voiceState = VoiceLifecycleState.ERROR
+                voiceState = VoiceLifecycleState.ERROR,
+                lastError = reason
             )
         }
     }
@@ -1573,8 +1623,13 @@ class ZoniForegroundService : Service() {
         }
 
         fun updateVoiceState(context: Context, state: VoiceLifecycleState) {
-            if ((isBackgroundCommandModeActive() || isWakeWordListeningActive()) &&
-                (state == VoiceLifecycleState.IDLE || state == VoiceLifecycleState.DISABLED)
+            val curState = _statusFlow.value.voiceState
+            val wakeArmedOrRecovering = isWakeWordListeningActive() ||
+                (isServiceRunning && curState == VoiceLifecycleState.RECONNECTING)
+            if ((isBackgroundCommandModeActive() || wakeArmedOrRecovering) &&
+                (state == VoiceLifecycleState.IDLE ||
+                    state == VoiceLifecycleState.DISABLED ||
+                    state == VoiceLifecycleState.ERROR)
             ) {
                 return
             }

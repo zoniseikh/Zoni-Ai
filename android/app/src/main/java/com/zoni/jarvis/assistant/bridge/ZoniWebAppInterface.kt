@@ -87,9 +87,29 @@ class ZoniWebAppInterface(
     fun getWakeWordStatusJson(): String =
         com.zoni.jarvis.assistant.service.ZoniForegroundService.getCurrentStatusSnapshot(context).toJson()
 
+    private fun requestMicAndNotificationPermissionsIfNeeded() {
+        val cb = onRequestRuntimePermissions ?: return
+        val perms = buildList {
+            if (!com.zoni.jarvis.assistant.service.ZoniForegroundService.hasMicPermission(context)) {
+                add(android.Manifest.permission.RECORD_AUDIO)
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                !com.zoni.jarvis.assistant.service.ZoniForegroundService.hasNotificationPermission(context)
+            ) {
+                add(android.Manifest.permission.POST_NOTIFICATIONS)
+            }
+        }.toTypedArray()
+        if (perms.isNotEmpty()) {
+            cb.invoke(perms)
+        }
+    }
+
     @JavascriptInterface
     fun setWakeWordEnabled(enabled: Boolean): String {
         return if (enabled) {
+            if (!com.zoni.jarvis.assistant.service.ZoniForegroundService.hasMicPermission(context)) {
+                requestMicAndNotificationPermissionsIfNeeded()
+            }
             com.zoni.jarvis.assistant.service.ZoniForegroundService.startWakeWordListening(
                 context,
                 preferences.getWakePhraseSync()
@@ -121,11 +141,15 @@ class ZoniWebAppInterface(
     }
 
     @JavascriptInterface
-    fun startBackgroundWakeWordJson(): String =
-        com.zoni.jarvis.assistant.service.ZoniForegroundService.startWakeWordListening(
+    fun startBackgroundWakeWordJson(): String {
+        if (!com.zoni.jarvis.assistant.service.ZoniForegroundService.hasMicPermission(context)) {
+            requestMicAndNotificationPermissionsIfNeeded()
+        }
+        return com.zoni.jarvis.assistant.service.ZoniForegroundService.startWakeWordListening(
             context,
             preferences.getWakePhraseSync()
         )
+    }
 
     @JavascriptInterface
     fun stopBackgroundWakeWordJson(): String =
@@ -136,6 +160,7 @@ class ZoniWebAppInterface(
         val parsed = com.zoni.jarvis.assistant.wakeword.VoiceLifecycleState.fromString(state)
         val bgCommandActive = com.zoni.jarvis.assistant.service.ZoniForegroundService.isBackgroundCommandModeActive()
         val wakeListeningActive = com.zoni.jarvis.assistant.service.ZoniForegroundService.isWakeWordListeningActive()
+        val serviceRunning = com.zoni.jarvis.assistant.service.ZoniForegroundService.isServiceRunning
         when (parsed) {
             com.zoni.jarvis.assistant.wakeword.VoiceLifecycleState.CONNECTING,
             com.zoni.jarvis.assistant.wakeword.VoiceLifecycleState.LISTENING,
@@ -151,6 +176,13 @@ class ZoniWebAppInterface(
                     if (preferences.isWakeWordEnabledSync() && preferences.isBackgroundListeningEnabledSync()) {
                         com.zoni.jarvis.assistant.service.ZoniForegroundService.resumeWakeWordAfterConversation(context)
                     }
+                }
+            }
+            com.zoni.jarvis.assistant.wakeword.VoiceLifecycleState.ERROR -> {
+                // Foreground Gemini Live / WebView errors must NEVER poison the independent
+                // on-device wake-word foreground service into ERROR.
+                if (!bgCommandActive && !wakeListeningActive && !serviceRunning) {
+                    com.zoni.jarvis.assistant.service.ZoniForegroundService.updateVoiceState(context, parsed)
                 }
             }
             else -> {

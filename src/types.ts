@@ -33,6 +33,7 @@ export interface SystemVitals {
   selectedAffectionName: string; // Global "Zoni Calls You" selection (default: "Boss")
   userNickname: string; // Compatibility alias
   selectedVoice: string;
+  voiceModulationProfile?: string;
   soundFxEnabled: boolean;
   totalInteractions: number;
   loveUnlockedPoints: number;

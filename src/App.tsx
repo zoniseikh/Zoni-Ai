@@ -136,6 +136,12 @@ import {
   type IncomingCallStatusSnapshot,
   type VoiceLifecycleState,
 } from './utils/voiceLifecycle';
+import {
+  buildVoiceSelectionNotice,
+  loadSavedVoiceModulationPreference,
+  persistVoiceModulationPreference,
+  resolveVoiceModulationProfile,
+} from './utils/voiceModulation';
 import { TaskStep } from './utils/taskExecutionEngine';
 import {
   ASSISTANT_TOOL_SPECS,
@@ -463,7 +469,7 @@ export default function App() {
 
   const [vitals, setVitals] = useState<SystemVitals>(() => {
     let savedMode: CompanionMode = 'romantic';
-    let savedVoice = 'Kore';
+    const savedVoicePref = loadSavedVoiceModulationPreference();
     let savedSfx = true;
     let savedName = 'Boss';
     let savedLang: SupportedLanguage = 'bn-BD';
@@ -472,8 +478,6 @@ export default function App() {
       if (m === 'romantic' || m === 'jarvis_gf' || m === 'playful' || m === 'late_night') {
         savedMode = m;
       }
-      const v = localStorage.getItem('zoni_selected_voice');
-      if (v && v.trim()) savedVoice = v.trim();
       const sfx = localStorage.getItem('zoni_sound_fx_enabled');
       if (sfx !== null) savedSfx = sfx !== 'false';
       const n = localStorage.getItem('zoni_selected_affection_name');
@@ -489,7 +493,8 @@ export default function App() {
       activeMode: savedMode,
       selectedAffectionName: savedName,
       userNickname: savedName,
-      selectedVoice: savedVoice,
+      selectedVoice: savedVoicePref.voiceId,
+      voiceModulationProfile: savedVoicePref.profileId,
       soundFxEnabled: savedSfx,
       totalInteractions: 3,
       loveUnlockedPoints: 120,
@@ -772,6 +777,9 @@ export default function App() {
   const selectedAffectionNameRef = useRef(selectedAffectionName);
   const activeModeRef = useRef<CompanionMode>(vitals.activeMode);
   const selectedVoiceRef = useRef<string>(vitals.selectedVoice);
+  const selectedModulationProfileRef = useRef<string>(
+    vitals.voiceModulationProfile || resolveVoiceModulationProfile(vitals.selectedVoice).id
+  );
 
   useEffect(() => {
     messagesRef.current = messages;
@@ -803,6 +811,10 @@ export default function App() {
   useEffect(() => {
     selectedVoiceRef.current = vitals.selectedVoice;
   }, [vitals.selectedVoice]);
+  useEffect(() => {
+    selectedModulationProfileRef.current =
+      vitals.voiceModulationProfile || resolveVoiceModulationProfile(vitals.selectedVoice).id;
+  }, [vitals.voiceModulationProfile, vitals.selectedVoice]);
 
   // Lazily initialized interruptible sentence-by-sentence TTS queue (prevents playback/mic overlap)
   const getStreamingTtsQueue = useCallback(() => {
@@ -812,10 +824,15 @@ export default function App() {
           if (signal.aborted || voiceMutedRef.current) return null;
           const apiKey = getGeminiApiKeyForRequest();
           if (!apiKey) return null;
+          const activeModulation = resolveVoiceModulationProfile(
+            selectedVoiceRef.current,
+            selectedModulationProfileRef.current
+          );
           const audioB64 = await synthesizeDirectGeminiTts({
             apiKey,
             text: segmentText,
-            voice: selectedVoiceRef.current || 'Kore',
+            voice: activeModulation.voiceId,
+            modulationStyle: activeModulation.speechStylePrompt,
             lang: activeLanguageRef.current,
           });
           return signal.aborted ? null : audioB64;
@@ -2909,15 +2926,20 @@ export default function App() {
             wsLastActivityAtRef.current = Date.now();
 
             if (targetTransport === 'byok_direct') {
-              const systemInstruction = buildZoniSystemInstruction(
+              const activeModulation = resolveVoiceModulationProfile(
+                selectedVoiceRef.current,
+                selectedModulationProfileRef.current
+              );
+              const baseInstruction = buildZoniSystemInstruction(
                 activeModeRef.current,
                 selectedAffectionNameRef.current,
                 undefined,
                 activeLanguageRef.current
               );
+              const systemInstruction = `${baseInstruction}\n\n[Active Gemini Voice Modulation Profile: ${activeModulation.name} — ${activeModulation.speechStylePrompt}]`;
               const setupPayload = buildDirectLiveSetupMessage({
                 model: directModelUsed,
-                voice: selectedVoiceRef.current,
+                voice: activeModulation.voiceId,
                 systemInstruction,
                 resumptionHandle: resumptionHandleRef.current,
                 includeTools: true,
@@ -4296,44 +4318,28 @@ export default function App() {
     [activeLanguage, selectedAffectionName, voiceAutoPlay, voiceMuted, stopAllSpeechPlayback, sendOverSharedWs]
   );
 
-  // Change voice modulator
+  // Change Gemini voice modulation profile and persist preference in localStorage
   const handleSelectVoice = useCallback(
-    (voiceId: string) => {
-      setVitals((v) => ({ ...v, selectedVoice: voiceId }));
-      selectedVoiceRef.current = voiceId;
-      if (typeof window !== 'undefined') {
-        localStorage.setItem('zoni_selected_voice', voiceId);
-      }
+    (voiceId: string, modulationProfileId?: string) => {
+      const saved = persistVoiceModulationPreference(voiceId, modulationProfileId);
+      const { profile } = saved;
 
-      let voiceNotice = '';
-      if (activeLanguage === 'bn-BD') {
-        switch (voiceId) {
-          case 'Kore':
-            voiceNotice = `কোর ভয়েস সেট করা হয়েছে। মিষ্টি ও কোমল সঙ্গিনীর কণ্ঠ সক্রিয়।`;
-            break;
-          case 'Aoede':
-            voiceNotice = `আইডি ভয়েস সেট করা হয়েছে। মৃদু ও স্বপ্নীল সুর সক্রিয়।`;
-            break;
-          case 'Zephyr':
-            voiceNotice = `জেফাইর ভয়েস সেট করা হয়েছে। স্পষ্ট ও ট্যাকটিক্যাল জার্ভিস কণ্ঠ সক্রিয়।`;
-            break;
-          case 'Puck':
-            voiceNotice = `পাক ভয়েস সেট করা হয়েছে। প্রাণবন্ত ও দুষ্টুমিষ্টি কণ্ঠ সক্রিয়।`;
-            break;
-          default:
-            voiceNotice = `${voiceId} ভয়েস সক্রিয় করা হয়েছে।`;
-        }
-      } else {
-        voiceNotice = `${voiceId} voice equipped. Gemini Live modulator is now active.`;
-      }
+      setVitals((v) => ({
+        ...v,
+        selectedVoice: profile.voiceId,
+        voiceModulationProfile: profile.id,
+      }));
+      selectedVoiceRef.current = profile.voiceId;
+      selectedModulationProfileRef.current = profile.id;
 
+      const voiceNotice = buildVoiceSelectionNotice(profile, activeLanguage);
       setLatestTranscript(voiceNotice);
       stopAllSpeechPlayback('voice_change');
 
       // Reconnect shared Live WebSocket with new voice config while preserving resumption handle if supported
       connectSharedLiveWs(true);
     },
-    [activeLanguage, isLiveActive, stopAllSpeechPlayback, connectSharedLiveWs]
+    [activeLanguage, stopAllSpeechPlayback, connectSharedLiveWs]
   );
 
   // Send Chat Box message through the SAME active Gemini Live WebSocket session
@@ -4853,17 +4859,29 @@ export default function App() {
   }, [selectedAffectionName, activeLanguage, vitals.activeMode, vitals.selectedVoice, voiceMuted]);
 
   useEffect(() => {
+    if (voiceLifecycleState === 'ERROR' && !isLiveActive) {
+      return;
+    }
     if (
-      (wakeWordStatus?.backgroundCommandMode || wakeWordStatus?.listening) &&
+      (wakeWordStatus?.backgroundCommandMode ||
+        wakeWordStatus?.listening ||
+        wakeWordStatus?.voiceState === 'RECONNECTING') &&
       !isLiveActive &&
       (voiceLifecycleState === 'IDLE' ||
         voiceLifecycleState === 'DISABLED' ||
-        voiceLifecycleState === 'WAKE_WORD_LISTENING')
+        voiceLifecycleState === 'WAKE_WORD_LISTENING' ||
+        voiceLifecycleState === 'RECONNECTING')
     ) {
       return;
     }
     notifyNativeVoiceSessionState(voiceLifecycleState);
-  }, [voiceLifecycleState, wakeWordStatus?.backgroundCommandMode, wakeWordStatus?.listening, isLiveActive]);
+  }, [
+    voiceLifecycleState,
+    wakeWordStatus?.backgroundCommandMode,
+    wakeWordStatus?.listening,
+    wakeWordStatus?.voiceState,
+    isLiveActive,
+  ]);
 
   useEffect(() => {
     const syncNativeStatuses = () => {

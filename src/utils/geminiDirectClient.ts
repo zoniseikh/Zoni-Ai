@@ -1313,18 +1313,22 @@ export async function synthesizeDirectGeminiTts(
     apiKey: string;
     text: string;
     voice?: string;
+    modulationStyle?: string;
     lang?: SupportedLanguage;
   },
   fetchFn: typeof fetch = fetch
 ): Promise<string> {
   const lang: SupportedLanguage = options.lang || 'bn-BD';
   const cleanKey = String(options.apiKey || '').trim();
-  const styleDescription =
+  const baseStyleDescription =
     lang === 'bn-BD'
       ? 'Sweet, natural, warm Bangladeshi Bengali pronunciation, affectionate and loving girlfriend voice'
       : lang === 'hi-IN'
       ? 'Warm, sweet, deeply affectionate, soothing Hindi girlfriend voice'
       : 'Warm, affectionate, smart, gentle English girlfriend voice';
+  const styleDescription = options.modulationStyle?.trim()
+    ? `${options.modulationStyle.trim()}; ${baseStyleDescription}`
+    : baseStyleDescription;
 
   const { data } = await callGeminiGenerateContentWithFallback(
     cleanKey,

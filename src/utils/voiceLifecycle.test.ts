@@ -6,6 +6,8 @@ import {
   WAKE_RESPONSE_PHRASE_BN,
   decideAppLaunchWakeAction,
   deriveVoiceLifecycleState,
+  deriveWakeWordErrorReason,
+  deriveWakeWordSectionState,
   evaluateWakeWordCandidate,
   isStopCommandModePhrase,
   stripWakePhraseFromCommand,
@@ -292,4 +294,88 @@ test('App-launch auto-start policy arms background wake word on open without bre
     'KEEP_CURRENT_SESSION'
   );
 });
+
+test('Foreground Gemini WS errors never poison active on-device Wake Word state into ERROR', () => {
+  const activeWakeSnapshot = {
+    wakeWordEnabled: true,
+    backgroundServiceRunning: true,
+    listening: true,
+    backgroundCommandMode: false,
+    wakePhrase: 'Zoni',
+    voiceState: 'WAKE_WORD_LISTENING' as const,
+    micPermissionGranted: true,
+    notificationPermissionGranted: true,
+    detectorEngine: 'on_device_two_stage_acoustic_gate',
+    lastDetectedAtMs: 0,
+    lastConfidence: 0,
+    lastError: '',
+  };
+
+  assert.equal(
+    deriveVoiceLifecycleState({
+      wsStatus: 'error',
+      assistantState: 'idle',
+      isLiveActive: false,
+      wakeWordStatus: activeWakeSnapshot,
+    }),
+    'WAKE_WORD_LISTENING'
+  );
+
+  assert.equal(
+    deriveWakeWordSectionState({
+      wakeWordStatus: activeWakeSnapshot,
+      isLiveActive: false,
+      bridgeConnected: true,
+    }),
+    'WAKE_WORD_LISTENING'
+  );
+
+  // Browser mode (no Android bridge) never shows false ERROR
+  assert.equal(
+    deriveWakeWordSectionState({
+      wakeWordStatus: null,
+      isLiveActive: false,
+      bridgeConnected: false,
+    }),
+    'APK ONLY'
+  );
+
+  // Transient mic recovery shows RECONNECTING with clear explanation (not ERROR)
+  const recoveringSnapshot = {
+    ...activeWakeSnapshot,
+    listening: false,
+    voiceState: 'RECONNECTING' as const,
+    lastError: 'Microphone hardware is busy; retrying automatically.',
+  };
+  assert.equal(
+    deriveWakeWordSectionState({
+      wakeWordStatus: recoveringSnapshot,
+      isLiveActive: false,
+      bridgeConnected: true,
+    }),
+    'RECONNECTING'
+  );
+
+  // Genuine wake-word error always produces a non-empty actionable explanation
+  const errorSnapshot = {
+    ...activeWakeSnapshot,
+    listening: false,
+    micPermissionGranted: false,
+    voiceState: 'ERROR' as const,
+    lastError: '',
+  };
+  const errState = deriveWakeWordSectionState({
+    wakeWordStatus: errorSnapshot,
+    isLiveActive: false,
+    bridgeConnected: true,
+  });
+  assert.equal(errState, 'ERROR');
+  const reason = deriveWakeWordErrorReason({
+    wakeWordStatus: errorSnapshot,
+    sectionState: errState,
+    bridgeConnected: true,
+  });
+  assert.ok(reason.includes('RECORD_AUDIO'));
+});
+
 

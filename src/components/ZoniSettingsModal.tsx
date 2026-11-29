@@ -13,7 +13,12 @@ import {
 import { verifyDirectGeminiApiKey } from '../utils/geminiDirectClient';
 import type { DeviceActionDiagnosticsState } from '../utils/liveToolRelay';
 import { ASSISTANT_TOOL_SPECS } from '../utils/assistantActionRegistry';
-import type { WakeWordStatusSnapshot, VoiceLifecycleState } from '../utils/voiceLifecycle';
+import {
+  deriveWakeWordErrorReason,
+  deriveWakeWordSectionState,
+  type WakeWordStatusSnapshot,
+  type VoiceLifecycleState,
+} from '../utils/voiceLifecycle';
 import {
   X,
   Settings,
@@ -44,9 +49,15 @@ import {
   EyeOff,
   Trash2,
   Database,
+  Sliders,
 } from 'lucide-react';
 import { getPermanentStorageHealth } from '../utils/localMemory';
 import type { PermanentStorageHealth } from '../utils/permanentMemoryBackup';
+import {
+  GEMINI_VOICE_MODULATION_PROFILES,
+  resolveVoiceModulationProfile,
+  type VoiceModulationProfile,
+} from '../utils/voiceModulation';
 
 export type GeminiConnectionSnapshot = ServerHealthSnapshot;
 export type BackendHealthSnapshot = ServerHealthSnapshot;
@@ -62,7 +73,7 @@ interface ZoniSettingsModalProps {
   deviceDiagnostics?: DeviceActionDiagnosticsState;
   onSelectMode: (mode: CompanionMode) => void;
   onUpdateAffectionName: (name: string) => void;
-  onSelectVoice: (voice: string) => void;
+  onSelectVoice: (voice: string, modulationProfileId?: string) => void;
   onToggleSoundFx?: () => void;
   onReconnectLive?: () => void;
   onOpenBackendSetup?: () => void;
@@ -119,6 +130,7 @@ export const ZoniSettingsModal: React.FC<ZoniSettingsModalProps> = ({
   const [keyFeedback, setKeyFeedback] = useState<{ ok: boolean; text: string } | null>(null);
   const [keyStatusVersion, setKeyStatusVersion] = useState(0);
   const [archiveHealth, setArchiveHealth] = useState<PermanentStorageHealth | null>(null);
+  const [modulationSavedNotice, setModulationSavedNotice] = useState<string | null>(null);
 
   useEffect(() => {
     setCustomInput(selectedAffectionName || 'Boss');
@@ -307,6 +319,40 @@ export const ZoniSettingsModal: React.FC<ZoniSettingsModalProps> = ({
     { id: 'Zephyr', label: 'Zephyr (Jarvis Crisp)', desc: 'Smooth, analytical yet caring sci-fi assistant' },
     { id: 'Puck', label: 'Puck (Playful & Bubbly)', desc: 'Cheeky, energetic, laughing & teasing' },
   ];
+
+  const activeModulationProfile = resolveVoiceModulationProfile(
+    vitals.selectedVoice,
+    vitals.voiceModulationProfile
+  );
+
+  const handleSelectModulationProfile = (profile: VoiceModulationProfile) => {
+    onSelectVoice(profile.voiceId, profile.id);
+    if (vitals.soundFxEnabled) playProceduralSfx('click');
+    setModulationSavedNotice(`Saved "${profile.name}" (${profile.voiceId}) to local storage.`);
+  };
+
+  const getModulationAccentClasses = (
+    accent: VoiceModulationProfile['accentTheme'],
+    isSelected: boolean
+  ) => {
+    if (!isSelected) {
+      return 'border-slate-800 bg-slate-950/55 text-slate-300 hover:border-cyan-500/40 hover:bg-slate-900/80';
+    }
+    switch (accent) {
+      case 'pink':
+        return 'border-pink-400/70 bg-pink-950/35 text-pink-100 shadow-[0_0_16px_rgba(236,72,153,0.22)]';
+      case 'indigo':
+        return 'border-indigo-400/70 bg-indigo-950/40 text-indigo-100 shadow-[0_0_16px_rgba(129,140,248,0.22)]';
+      case 'cyan':
+        return 'border-cyan-400/70 bg-cyan-950/35 text-cyan-100 shadow-[0_0_16px_rgba(34,211,238,0.22)]';
+      case 'amber':
+        return 'border-amber-400/70 bg-amber-950/35 text-amber-100 shadow-[0_0_16px_rgba(251,191,36,0.2)]';
+      case 'violet':
+        return 'border-violet-400/70 bg-violet-950/35 text-violet-100 shadow-[0_0_16px_rgba(167,139,250,0.22)]';
+      case 'emerald':
+        return 'border-emerald-400/70 bg-emerald-950/35 text-emerald-100 shadow-[0_0_16px_rgba(52,211,153,0.22)]';
+    }
+  };
 
   return (
     <div
@@ -563,7 +609,139 @@ export const ZoniSettingsModal: React.FC<ZoniSettingsModalProps> = ({
             )}
           </section>
 
+          {/* SECTION 3B: GEMINI VOICE MODULATION PROFILES */}
+          <section
+            data-testid="gemini-voice-modulation-section"
+            aria-labelledby="gemini-voice-modulation-heading"
+            className="p-4 rounded-xl bg-slate-900/65 border border-cyan-500/35 space-y-3.5"
+          >
+            <div className="flex items-center justify-between gap-2 pb-2 border-b border-cyan-500/20">
+              <div className="flex items-center gap-2 min-w-0">
+                <Sliders className="w-4 h-4 text-cyan-300 shrink-0" />
+                <h4
+                  id="gemini-voice-modulation-heading"
+                  className="font-sci-fi text-xs tracking-wider text-cyan-200 uppercase truncate"
+                >
+                  Gemini Voice Modulation Profiles (ভয়েস মডুলেশন প্রোফাইল)
+                </h4>
+              </div>
+              <span className="text-[10px] font-mono text-emerald-300 shrink-0">
+                AUTO-SAVED
+              </span>
+            </div>
+
+            {/* Active Modulation Readout */}
+            <div
+              data-testid="active-voice-modulation-summary"
+              className="p-3 rounded-lg bg-slate-950/80 border border-cyan-500/20 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2"
+            >
+              <div className="min-w-0">
+                <div className="text-[10px] font-mono uppercase tracking-wider text-slate-400">
+                  ACTIVE MODULATION PROFILE
+                </div>
+                <div className="font-hud text-sm font-bold text-cyan-100 truncate">
+                  {activeModulationProfile.name}
+                </div>
+                <div className="text-[11px] text-slate-400">
+                  {activeModulationProfile.modulationLabel} · Gemini Voice:{' '}
+                  <span className="font-mono text-cyan-300">{activeModulationProfile.voiceId}</span>
+                </div>
+              </div>
+              <div className="grid grid-cols-3 gap-2 text-[10px] font-mono shrink-0">
+                <div className="px-2 py-1.5 rounded bg-slate-900/90 border border-slate-800">
+                  <div className="text-slate-500">TIMBRE</div>
+                  <div className="text-cyan-200 font-semibold">{activeModulationProfile.timbre}</div>
+                </div>
+                <div className="px-2 py-1.5 rounded bg-slate-900/90 border border-slate-800">
+                  <div className="text-slate-500">CADENCE</div>
+                  <div className="text-pink-200 font-semibold">{activeModulationProfile.cadence}</div>
+                </div>
+                <div className="px-2 py-1.5 rounded bg-slate-900/90 border border-slate-800">
+                  <div className="text-slate-500">ENERGY</div>
+                  <div className="text-emerald-200 font-semibold">{activeModulationProfile.energy}</div>
+                </div>
+              </div>
+            </div>
+
+            {/* Selectable Gemini Voice Modulation Profile Grid */}
+            <div
+              role="group"
+              aria-label="Gemini Voice Modulation Profiles"
+              className="grid grid-cols-1 sm:grid-cols-2 gap-2.5"
+            >
+              {GEMINI_VOICE_MODULATION_PROFILES.map((profile) => {
+                const isSelected = activeModulationProfile.id === profile.id;
+                return (
+                  <button
+                    key={profile.id}
+                    type="button"
+                    aria-pressed={isSelected}
+                    data-testid={`voice-modulation-profile-${profile.id}`}
+                    onClick={() => handleSelectModulationProfile(profile)}
+                    className={`p-3 rounded-xl border text-left transition-all cursor-pointer ${getModulationAccentClasses(
+                      profile.accentTheme,
+                      isSelected
+                    )}`}
+                  >
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="min-w-0">
+                        <div className="font-hud font-bold text-xs tracking-wide truncate">
+                          {profile.name}
+                        </div>
+                        <div className="text-[10px] font-mono text-cyan-300/80 mt-0.5">
+                          {profile.modulationLabel}
+                        </div>
+                      </div>
+                      {isSelected ? (
+                        <span className="inline-flex items-center gap-1 text-[9px] font-mono font-bold uppercase text-emerald-300 shrink-0">
+                          <Check className="w-3 h-3" />
+                          ACTIVE
+                        </span>
+                      ) : (
+                        <span className="text-[10px] font-mono text-slate-500 shrink-0">
+                          {profile.voiceId}
+                        </span>
+                      )}
+                    </div>
+                    <p className="text-[11px] text-slate-400 font-normal mt-1.5 leading-snug">
+                      {profile.description}
+                    </p>
+                    <div className="mt-2 pt-1.5 border-t border-white/5 flex items-center justify-between text-[10px] font-mono text-slate-400">
+                      <span>{profile.timbre}</span>
+                      <span>
+                        {profile.cadence} · {profile.energy}
+                      </span>
+                    </div>
+                  </button>
+                );
+              })}
+            </div>
+
+            {modulationSavedNotice && (
+              <p
+                data-testid="voice-modulation-saved-notice"
+                className="text-[11px] font-mono text-emerald-300 flex items-center gap-1.5"
+              >
+                <Check className="w-3.5 h-3.5 shrink-0" />
+                <span>{modulationSavedNotice}</span>
+              </p>
+            )}
+          </section>
+
           {/* SECTION 4: WAKE WORD & 24-HOUR BACKGROUND LISTENING */}
+          {(() => {
+            const bridgeConnected = Boolean(deviceDiagnostics?.bridgeConnected);
+            const wakeWordSectionState = deriveWakeWordSectionState({
+              wakeWordStatus,
+              isLiveActive,
+              bridgeConnected,
+            });
+            const wakeWordErrorReason = deriveWakeWordErrorReason({
+              wakeWordStatus,
+              sectionState: wakeWordSectionState,
+              bridgeConnected,
+            });
+            return (
           <section
             data-testid="wake-word-settings-section"
             className="p-4 rounded-xl bg-slate-900/60 border border-pink-500/30 space-y-3 font-mono text-xs"
@@ -578,20 +756,23 @@ export const ZoniSettingsModal: React.FC<ZoniSettingsModalProps> = ({
               <span
                 data-testid="wake-word-voice-state"
                 className={`text-[10px] font-bold px-2 py-0.5 rounded border shrink-0 ${
-                  voiceLifecycleState === 'ERROR'
+                  wakeWordSectionState === 'ERROR'
                     ? 'bg-rose-950/60 border-rose-500/50 text-rose-300'
-                    : voiceLifecycleState === 'WAKE_WORD_LISTENING' ||
-                      voiceLifecycleState === 'LISTENING' ||
-                      voiceLifecycleState === 'CONNECTED'
+                    : wakeWordSectionState === 'RECONNECTING'
+                    ? 'bg-amber-950/60 border-amber-500/50 text-amber-300'
+                    : wakeWordSectionState === 'WAKE_WORD_LISTENING' ||
+                      wakeWordSectionState === 'LISTENING' ||
+                      wakeWordSectionState === 'CONNECTED'
                     ? 'bg-emerald-950/60 border-emerald-500/50 text-emerald-300'
-                    : voiceLifecycleState === 'SPEAKING' ||
-                      voiceLifecycleState === 'PROCESSING' ||
-                      voiceLifecycleState === 'WAKE_WORD_DETECTED'
+                    : wakeWordSectionState === 'SPEAKING' ||
+                      wakeWordSectionState === 'PROCESSING' ||
+                      wakeWordSectionState === 'WAKE_WORD_DETECTED' ||
+                      wakeWordSectionState === 'PAUSED'
                     ? 'bg-cyan-950/60 border-cyan-500/50 text-cyan-300'
                     : 'bg-slate-950 border-slate-700 text-slate-300'
                 }`}
               >
-                {voiceLifecycleState}
+                {wakeWordSectionState}
               </span>
             </div>
 
@@ -714,14 +895,38 @@ export const ZoniSettingsModal: React.FC<ZoniSettingsModalProps> = ({
               <p className="text-[11px] font-sans text-emerald-300">{wakePhraseSavedNotice}</p>
             )}
 
-            {wakeWordStatus?.lastError && (
-              <div className="p-2 rounded-lg bg-amber-950/40 border border-amber-500/40 text-amber-200 font-sans text-[11px] flex items-start gap-2">
-                <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
-                <span>{wakeWordStatus.lastError}</span>
+            {wakeWordErrorReason && (
+              <div
+                data-testid="wake-word-error-reason"
+                className={`p-2.5 rounded-lg border font-sans text-[11px] flex items-start gap-2 ${
+                  wakeWordSectionState === 'ERROR'
+                    ? 'bg-rose-950/40 border-rose-500/40 text-rose-200'
+                    : 'bg-amber-950/40 border-amber-500/40 text-amber-200'
+                }`}
+              >
+                <AlertTriangle
+                  className={`w-4 h-4 shrink-0 mt-0.5 ${
+                    wakeWordSectionState === 'ERROR' ? 'text-rose-400' : 'text-amber-400'
+                  }`}
+                />
+                <span>{wakeWordErrorReason}</span>
               </div>
             )}
 
             <div className="flex flex-wrap gap-2 pt-1 font-hud">
+              {(wakeWordSectionState === 'ERROR' || wakeWordSectionState === 'RECONNECTING') &&
+                onStartBackgroundWakeWord && (
+                  <button
+                    type="button"
+                    data-testid="retry-wake-word-btn"
+                    onClick={onStartBackgroundWakeWord}
+                    className="px-3 py-1.5 rounded-lg border border-emerald-500/50 bg-emerald-950/60 hover:bg-emerald-900/60 text-emerald-200 text-xs font-bold flex items-center gap-1.5 cursor-pointer"
+                  >
+                    <RefreshCw className="w-3.5 h-3.5" />
+                    <span>RETRY WAKE WORD</span>
+                  </button>
+                )}
+
               {wakeWordStatus?.backgroundServiceRunning || wakeWordStatus?.wakeWordEnabled ? (
                 <button
                   type="button"
@@ -785,6 +990,8 @@ export const ZoniSettingsModal: React.FC<ZoniSettingsModalProps> = ({
               On Android 12–14+, disable battery optimization for reliable background uptime.
             </p>
           </section>
+            );
+          })()}
 
           {/* SECTION 5: GEMINI API KEY (BYOK) & LIVE CONNECTION */}
           <section
