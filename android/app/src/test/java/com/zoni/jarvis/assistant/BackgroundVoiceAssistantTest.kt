@@ -228,4 +228,50 @@ class BackgroundVoiceAssistantTest {
             )
         )
     }
+
+    @Test
+    fun voiceCommandActionMapperMapsCreateReminderWithNotificationPermission() {
+        val cmd = VoiceCommand.CreateReminder(note = "Take medicine", timeLabel = "8 PM")
+        val req = VoiceCommandActionMapper.toTypedActionRequest(cmd)
+        assertNotNull(req)
+        assertEquals(AllowedActionType.CREATE_REMINDER, req!!.actionType)
+        assertEquals("Take medicine", req.arguments["note"])
+        assertEquals("8 PM", req.arguments["time"])
+        assertTrue(req.requiredPermissions.contains("POST_NOTIFICATIONS"))
+    }
+
+    @Test
+    fun fullContinuousCommandSessionReturnsCleanlyToWakeWordListeningOnStopPhrase() {
+        // Wake detected -> Voice greeting "হ্যাঁ, বলো।"
+        val t1 = BackgroundCommandPolicy.reduce(
+            BackgroundAssistantMode.WAKE_WORD_LISTENING,
+            BackgroundAssistantEvent.WakeWordDetected()
+        )
+        assertEquals(BackgroundAssistantMode.WAKE_GREETING, t1.nextMode)
+        assertEquals("হ্যাঁ, বলো।", t1.spokenGreeting)
+        assertFalse(t1.shouldOpenActivity)
+        assertFalse(t1.shouldPostWakeNotification)
+
+        // Greeting finishes -> Continuous Command Mode with command mic active
+        val t2 = BackgroundCommandPolicy.reduce(
+            t1.nextMode,
+            BackgroundAssistantEvent.WakeGreetingCompleted
+        )
+        assertEquals(BackgroundAssistantMode.CONTINUOUS_COMMAND_MODE, t2.nextMode)
+        assertTrue(t2.shouldStartContinuousMic)
+
+        // Consecutive commands keep Continuous Command Mode alive
+        val t3 = BackgroundCommandPolicy.reduce(t2.nextMode, BackgroundAssistantEvent.CommandCompleted)
+        assertEquals(BackgroundAssistantMode.CONTINUOUS_COMMAND_MODE, t3.nextMode)
+        val t4 = BackgroundCommandPolicy.reduce(t3.nextMode, BackgroundAssistantEvent.GeminiTurnCompleted)
+        assertEquals(BackgroundAssistantMode.CONTINUOUS_COMMAND_MODE, t4.nextMode)
+
+        // Explicit Bengali/English stop phrase returns to WAKE_WORD_LISTENING
+        assertTrue(BackgroundCommandPolicy.isStopCommandModePhrase("ধন্যবাদ জনি"))
+        assertTrue(BackgroundCommandPolicy.isStopCommandModePhrase("Stop Listening"))
+        val t5 = BackgroundCommandPolicy.reduce(t4.nextMode, BackgroundAssistantEvent.StopPhraseDetected)
+        assertEquals(BackgroundAssistantMode.WAKE_WORD_LISTENING, t5.nextMode)
+        assertTrue(t5.shouldResumeWakeWord)
+        assertTrue(t5.shouldStopBackgroundLive)
+    }
 }

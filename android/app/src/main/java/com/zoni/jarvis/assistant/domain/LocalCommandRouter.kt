@@ -176,7 +176,7 @@ class LocalCommandRouter(
             "open", "launch", "start", "play", "call", "dial", "message", "send",
             "whatsapp", "youtube", "click", "tap", "press", "scroll", "go",
             "search", "find", "turn", "set", "volume", "flashlight", "torch",
-            "settings", "zoni", "জোনি", "খোলো", "খুলো", "কল", "মেসেজ", "ক্লিক",
+            "settings", "zoni", "johnny", "জোনি", "জনি", "reminder", "রিমাইন্ডার", "খোলো", "খুলো", "কল", "মেসেজ", "ক্লিক",
             "স্ক্রল", "সার্চ", "হোয়াটসঅ্যাপ", "ইউটিউব", "खोलो", "कॉल", "मैसेज"
         )
 
@@ -268,7 +268,9 @@ class LocalCommandRouter(
             is VoiceCommand.RejectIncomingCall,
             is VoiceCommand.EndActiveCall,
             is VoiceCommand.ToggleFlashlight,
-            is VoiceCommand.OpenSettings -> true
+            is VoiceCommand.OpenSettings,
+            is VoiceCommand.CreateReminder,
+            is VoiceCommand.ListUpcomingTasks -> true
             else -> false
         }
 

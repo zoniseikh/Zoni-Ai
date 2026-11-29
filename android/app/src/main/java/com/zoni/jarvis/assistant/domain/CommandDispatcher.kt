@@ -27,7 +27,13 @@ class CommandDispatcher {
      */
     fun stripWakeWord(rawText: String): String {
         return rawText.trim()
-            .replace(Regex("^(?:hey\\s+|ওহে\\s+|হেই\\s+)?(?:zoni\\s*ai|zoni|জোনি\\s*এআই|জোনি|জনি\\s*এআই|জনি|ज़ोनी\\s*एआई|ज़ोनी|जोनी)\\s*[,:\\-!।]*\\s*", RegexOption.IGNORE_CASE), "")
+            .replace(
+                Regex(
+                    "^(?:hey\\s+|ওহে\\s+|হে\\s+|হেই\\s+)?(?:johnny\\s*[,:\\-!।]*\\s*johnny|johnny|johny|jonny|জনি\\s*[,:\\-!।]*\\s*জনি|জনি|জনী|zoni\\s*ai|zoni|জোনি\\s*এআই|জোনি|ज़ोनी\\s*एआई|ज़ोनी|जोनी)\\s*[,:\\-!।]*\\s*",
+                    RegexOption.IGNORE_CASE
+                ),
+                ""
+            )
             .trim()
     }
 
@@ -131,6 +137,17 @@ class CommandDispatcher {
         val contactCall = parseContactCall(cleaned)
         if (contactCall != null) {
             return contactCall
+        }
+
+        // 8b. Reminders ("একটা Reminder তৈরি করো", "কাল সকাল ৮টায় ওষুধ খাওয়ার রিমাইন্ডার তৈরি করো", "Remind me to call mom")
+        val reminderCmd = parseCreateReminderCommand(cleaned)
+        if (reminderCmd != null) {
+            return reminderCmd
+        }
+
+        // 8c. Upcoming Tasks / Reminders Recall ("আমার পরবর্তী কাজগুলো বলো", "What are my upcoming tasks?")
+        if (isListUpcomingTasksCommand(lower)) {
+            return VoiceCommand.ListUpcomingTasks(cleaned)
         }
 
         // 9. App Launching ("জনি, WhatsApp খোলো।", "YouTube খোলো", "Open WhatsApp")
@@ -764,11 +781,60 @@ class CommandDispatcher {
         return null
     }
 
+    private fun parseCreateReminderCommand(raw: String): VoiceCommand.CreateReminder? {
+        val clean = raw.trim().trimEnd('।', '.', '!', '?').trim()
+        if (clean.isEmpty()) return null
+
+        // English: "remind me to call mom at 7 PM", "create a reminder to pay bills", "set a reminder for meeting"
+        val enRemind = Regex(
+            "^(?:please\\s+)?(?:remind\\s+me\\s+(?:to\\s+|about\\s+)?|(?:create|set|add|make)\\s+(?:a\\s+|new\\s+)?reminder(?:\\s+(?:to|for|about))?\\s*)(.*)$",
+            RegexOption.IGNORE_CASE
+        ).find(clean)
+        if (enRemind != null) {
+            val rest = enRemind.groupValues[1].trim()
+            val timeMatch = Regex("\\b(at\\s+\\d{1,2}(?::\\d{2})?\\s*(?:am|pm)?|tomorrow(?:\\s+at\\s+\\d{1,2}(?::\\d{2})?\\s*(?:am|pm)?)?|in\\s+\\d+\\s*(?:minutes?|mins?|hours?|hrs?))\\b", RegexOption.IGNORE_CASE).find(rest)
+            val timeLabel = timeMatch?.value?.trim().orEmpty()
+            val note = if (timeLabel.isNotEmpty()) rest.replace(timeLabel, "").trim().trimEnd(',', '-') else rest
+            return VoiceCommand.CreateReminder(note = note.trim(), timeLabel = timeLabel)
+        }
+
+        // Bengali: "একটা Reminder তৈরি করো", "কাল সকাল ৮টায় ওষুধ খাওয়ার রিমাইন্ডার তৈরি করো", "রিমাইন্ডার সেট করো ..."
+        val bnHasReminder = Regex("(?:reminder|রিমাইন্ডার|মনে\\s*করিয়ে\\s*দিও|মনে\\s*করিয়ে\\s*দিও)", RegexOption.IGNORE_CASE).containsMatchIn(clean)
+        val bnHasCreateVerb = Regex("(?:তৈরি\\s*করো|তৈরী\\s*করো|বানাও|সেট\\s*করো|যোগ\\s*করো|দাও|রাখো|মনে\\s*করিয়ে\\s*দিও|মনে\\s*করিয়ে\\s*দিও)", RegexOption.IGNORE_CASE).containsMatchIn(clean)
+        if (bnHasReminder && bnHasCreateVerb) {
+            val extracted = clean
+                .replace(Regex("(?:একটা|একটি|নতুন|আমার\\s*জন্য)\\s*", RegexOption.IGNORE_CASE), "")
+                .replace(Regex("(?:reminder|রিমাইন্ডার)(?:-?এর|\\s*এর)?", RegexOption.IGNORE_CASE), "")
+                .replace(Regex("(?:তৈরি\\s*করো|তৈরী\\s*করো|বানাও|সেট\\s*করো|যোগ\\s*করো|করে\\s*দাও|দাও|রাখো|মনে\\s*করিয়ে\\s*দিও|মনে\\s*করিয়ে\\s*দিও)", RegexOption.IGNORE_CASE), "")
+                .replace(Regex("^[:\\-,\\s]+|[:\\-,\\s]+$"), "")
+                .trim()
+            return VoiceCommand.CreateReminder(note = extracted, timeLabel = "")
+        }
+
+        return null
+    }
+
+    private fun isListUpcomingTasksCommand(lower: String): Boolean {
+        return Regex(
+            "(?:আমার\\s*(?:পরবর্তী|আগামী|বাকি|আজকের)?\\s*(?:কাজগুলো|কাজগুলি|টাস্কগুলো|রিমাইন্ডারগুলো|রিমাইন্ডার)\\s*(?:বলো|দেখাও|কী\\s*কী|কি\\s*কি|আছে)?)|" +
+            "(?:(?:what\\s+are\\s+|show\\s+|list\\s+|tell\\s+me\\s+)?my\\s+(?:upcoming|next|pending|today'?s)?\\s*(?:tasks?|to-?dos?|reminders?))|" +
+            "(?:upcoming\\s+tasks?|show\\s+reminders?|list\\s+tasks?)",
+            RegexOption.IGNORE_CASE
+        ).containsMatchIn(lower)
+    }
+
     private fun parseAppLaunch(raw: String): VoiceCommand.OpenApp? {
+        val genericAppTargets = setOf(
+            "একটি অ্যাপ", "একটা অ্যাপ", "কোনো অ্যাপ", "কোন অ্যাপ", "অ্যাপ",
+            "an app", "a app", "any app", "some app", "app"
+        )
         val openBengaliMatch = Regex("^([\\p{L}\\p{M}\\w\\s]+?)\\s*(?:খোলো|ওপেন\\s*করো|চালু\\s*করো)[.,?!।]*$", RegexOption.IGNORE_CASE).find(raw)
         if (openBengaliMatch != null) {
             val appQuery = openBengaliMatch.groupValues[1].trim()
             if (appQuery.isNotBlank() && !appQuery.contains("সেটিংস") && !appQuery.contains("টর্চ") && !appQuery.contains("লাইট")) {
+                if (appQuery.lowercase() in genericAppTargets) {
+                    return VoiceCommand.OpenApp("")
+                }
                 return VoiceCommand.OpenApp(appQuery)
             }
         }
@@ -777,6 +843,9 @@ class CommandDispatcher {
         if (openEnglishMatch != null) {
             val appQuery = openEnglishMatch.groupValues[1].trim()
             if (appQuery.isNotBlank() && !appQuery.contains("settings") && !appQuery.contains("flashlight")) {
+                if (appQuery.lowercase() in genericAppTargets) {
+                    return VoiceCommand.OpenApp("")
+                }
                 return VoiceCommand.OpenApp(appQuery)
             }
         }

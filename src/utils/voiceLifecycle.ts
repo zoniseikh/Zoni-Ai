@@ -66,14 +66,14 @@ export const WAKE_WORD_ALIAS_CATALOG: readonly WakeWordAliasDefinition[] = [
     group: 'primary',
     label: 'Johnny',
     languageLabel: 'EN Primary',
-    examples: 'Johnny / johnny / JOHN-NY',
+    examples: 'Johnny / JOHN-NY / Johnny, Johnny',
   },
   {
     id: 'johnny_bn',
     group: 'primary',
     label: 'জনি',
     languageLabel: 'BN Primary',
-    examples: 'জনি / জনী',
+    examples: 'জনি / জনী / জনি জনি',
   },
   {
     id: 'hey_johnny_en',
@@ -171,6 +171,18 @@ export interface WakeWordStatusSnapshot {
   lastConfidence: number;
   lastVerificationLatencyMs?: number;
   lastError: string;
+  wakeMicrophoneStatus?: string;
+  acousticDetectionStatus?: string;
+  speechRecognitionStatus?: string;
+  lastRecognizedTranscript?: string;
+  wakeWordMatchStatus?: string;
+  assistantActivationStatus?: string;
+  greetingStatus?: string;
+  wakeToGreetingLatencyMs?: number;
+  geminiLiveStatus?: string;
+  commandMicrophoneStatus?: string;
+  commandExecutionStatus?: string;
+  lastCommandSummary?: string;
 }
 
 export const WAKE_RESPONSE_PHRASE_BN = 'হ্যাঁ, বলো।';
@@ -331,7 +343,15 @@ interface AliasVariant {
 }
 
 const JOHNNY_ALIAS_VARIANTS: readonly AliasVariant[] = [
-  // Secondary multi-word phrases checked first so "Hey Johnny" / "হে জনি" match cleanly as secondary
+  // Repeated primary wake phrases checked first so "Johnny, Johnny" / "জনি জনি" emit a single clean wake event
+  { phrase: 'johnny johnny', weight: 1.0, aliasId: 'johnny_en' },
+  { phrase: 'johny johny', weight: 0.96, aliasId: 'johnny_en' },
+  { phrase: 'jonny jonny', weight: 0.95, aliasId: 'johnny_en' },
+  { phrase: 'জনি জনি', weight: 1.0, aliasId: 'johnny_bn' },
+  { phrase: 'জনী জনী', weight: 0.98, aliasId: 'johnny_bn' },
+  { phrase: 'জনি জনী', weight: 0.98, aliasId: 'johnny_bn' },
+  { phrase: 'জনী জনি', weight: 0.98, aliasId: 'johnny_bn' },
+  // Secondary multi-word phrases checked before single-word forms
   { phrase: 'hey johnny', weight: 1.0, aliasId: 'hey_johnny_en' },
   { phrase: 'hey johny', weight: 0.96, aliasId: 'hey_johnny_en' },
   { phrase: 'hey jonny', weight: 0.96, aliasId: 'hey_johnny_en' },
@@ -480,7 +500,9 @@ export function evaluateWakeWordCandidate(
   const configuredNorm = normalizeWakeText(config.wakePhrase) || 'johnny';
   const isDefaultJohnnyMode =
     configuredNorm === 'johnny' ||
+    configuredNorm === 'johnny johnny' ||
     configuredNorm === 'জনি' ||
+    configuredNorm === 'জনি জনি' ||
     configuredNorm === 'hey johnny' ||
     configuredNorm === 'হে জনি';
 
@@ -825,6 +847,266 @@ export function deriveWakeWordErrorReason(params: {
     return 'Microphone is temporarily busy — ZONI is automatically retrying on-device wake-word capture.';
   }
   return 'Background wake-word service could not initialize microphone capture. Tap Retry Wake Word or check Battery/Microphone permissions.';
+}
+
+export type DiagnosticRowTone = 'ok' | 'active' | 'warn' | 'error' | 'muted';
+
+export interface WakeDiagnosticRow {
+  id:
+    | 'foreground_service'
+    | 'wake_microphone'
+    | 'acoustic_detection'
+    | 'speech_recognition'
+    | 'last_transcript'
+    | 'wake_word_match'
+    | 'assistant_activation'
+    | 'greeting'
+    | 'gemini_live'
+    | 'command_microphone'
+    | 'command_execution';
+  label: string;
+  value: string;
+  tone: DiagnosticRowTone;
+  detail?: string;
+}
+
+function classifyDiagnosticTone(value: string): DiagnosticRowTone {
+  const upper = value.toUpperCase();
+  if (
+    upper.startsWith('ERROR') ||
+    upper.startsWith('FAILED') ||
+    upper.startsWith('BLOCKED')
+  ) {
+    return 'error';
+  }
+  if (
+    upper.startsWith('RUNNING') ||
+    upper.startsWith('READY') ||
+    upper.startsWith('ACTIVE') ||
+    upper.startsWith('MATCHED') ||
+    upper.startsWith('SUCCESS') ||
+    upper.startsWith('PLAYED') ||
+    upper.startsWith('CONNECTED')
+  ) {
+    return 'ok';
+  }
+  if (
+    upper.startsWith('CONNECTING') ||
+    upper.startsWith('VERIFYING') ||
+    upper.startsWith('PAUSED') ||
+    upper.startsWith('RECOVERING') ||
+    upper.startsWith('NOT MATCHED')
+  ) {
+    return 'warn';
+  }
+  return 'muted';
+}
+
+/**
+ * Produces the exact 11-row honest diagnostics model for Settings Section 4.
+ * NEVER fabricates READY or ACTIVE when the native foreground service or microphone
+ * is not actually running and initialized.
+ */
+export function deriveWakeDiagnosticsPanel(
+  wakeWordStatus: WakeWordStatusSnapshot | null | undefined,
+  bridgeConnected: boolean
+): WakeDiagnosticRow[] {
+  if (!wakeWordStatus || !bridgeConnected) {
+    const unavailable = !bridgeConnected ? 'STOPPED (APK ONLY)' : 'STOPPED';
+    return [
+      { id: 'foreground_service', label: 'Foreground Service', value: unavailable, tone: 'muted' },
+      { id: 'wake_microphone', label: 'Wake Microphone', value: 'STOPPED', tone: 'muted' },
+      { id: 'acoustic_detection', label: 'Acoustic Detection', value: 'STOPPED', tone: 'muted' },
+      { id: 'speech_recognition', label: 'Speech Recognition', value: 'STANDBY', tone: 'muted' },
+      { id: 'last_transcript', label: 'Last Recognized Transcript', value: '—', tone: 'muted' },
+      { id: 'wake_word_match', label: 'Wake Word', value: 'WAITING', tone: 'muted' },
+      { id: 'assistant_activation', label: 'Assistant Activation', value: 'STANDBY', tone: 'muted' },
+      { id: 'greeting', label: 'Greeting ("হ্যাঁ, বলো।")', value: 'PENDING', tone: 'muted' },
+      { id: 'gemini_live', label: 'Gemini Live', value: 'STANDBY', tone: 'muted' },
+      { id: 'command_microphone', label: 'Command Microphone', value: 'STANDBY', tone: 'muted' },
+      { id: 'command_execution', label: 'Command Execution', value: 'IDLE', tone: 'muted' },
+    ];
+  }
+
+  const fgRunning = Boolean(wakeWordStatus.backgroundServiceRunning);
+  const micPerm = Boolean(wakeWordStatus.micPermissionGranted);
+  const commandMicReady = Boolean(wakeWordStatus.commandMicrophoneReady);
+  const geminiConnected = Boolean(wakeWordStatus.geminiConnected);
+  const lastErr = wakeWordStatus.lastError?.trim() || '';
+
+  const fgValue = fgRunning ? 'RUNNING' : 'STOPPED';
+
+  const rawWakeMic = (wakeWordStatus.wakeMicrophoneStatus || '').trim().toUpperCase();
+  const wakeMicValue =
+    !micPerm
+      ? 'ERROR'
+      : rawWakeMic
+      ? rawWakeMic === 'READY' && !fgRunning
+        ? 'STOPPED'
+        : rawWakeMic
+      : wakeWordStatus.listening && fgRunning
+      ? 'READY'
+      : commandMicReady
+      ? 'PAUSED'
+      : fgRunning && wakeWordStatus.voiceState === 'ERROR'
+      ? 'ERROR'
+      : 'STOPPED';
+
+  const rawAcoustic = (wakeWordStatus.acousticDetectionStatus || '').trim().toUpperCase();
+  const acousticValue =
+    !micPerm
+      ? 'BLOCKED'
+      : rawAcoustic
+      ? rawAcoustic === 'ACTIVE' && (!fgRunning || wakeMicValue !== 'READY')
+        ? 'STOPPED'
+        : rawAcoustic
+      : wakeWordStatus.listening && fgRunning
+      ? 'ACTIVE'
+      : commandMicReady
+      ? 'PAUSED'
+      : fgRunning && wakeWordStatus.voiceState === 'ERROR'
+      ? 'BLOCKED'
+      : 'STOPPED';
+
+  const rawSpeechRec = (wakeWordStatus.speechRecognitionStatus || '').trim().toUpperCase();
+  const speechRecValue =
+    rawSpeechRec || (fgRunning && micPerm ? 'READY' : !micPerm ? 'ERROR' : 'STANDBY');
+
+  const transcript = (wakeWordStatus.lastRecognizedTranscript || '').trim();
+  const transcriptValue = transcript ? `"${transcript}"` : '—';
+
+  const rawMatch = (wakeWordStatus.wakeWordMatchStatus || '').trim().toUpperCase();
+  const matchValue =
+    rawMatch ||
+    (wakeWordStatus.lastDetectedAtMs > 0 &&
+    (wakeWordStatus.diagnosticStage === 'WAKE_WORD_MATCHED' ||
+      wakeWordStatus.diagnosticStage === 'BACKGROUND_ACTIVATION' ||
+      commandMicReady)
+      ? 'MATCHED'
+      : 'WAITING');
+
+  const rawActivation = (wakeWordStatus.assistantActivationStatus || '').trim().toUpperCase();
+  const activationValue =
+    rawActivation ||
+    (commandMicReady ||
+    wakeWordStatus.voiceState === 'WAKE_WORD_DETECTED' ||
+    wakeWordStatus.voiceState === 'ACTIVATING' ||
+    wakeWordStatus.diagnosticStage === 'GREETING_STARTED' ||
+    wakeWordStatus.diagnosticStage === 'GREETING_COMPLETED'
+      ? 'SUCCESS'
+      : wakeWordStatus.voiceState === 'ERROR'
+      ? 'FAILED'
+      : 'STANDBY');
+
+  const rawGreeting = (wakeWordStatus.greetingStatus || '').trim().toUpperCase();
+  const latencyMs =
+    typeof wakeWordStatus.wakeToGreetingLatencyMs === 'number' &&
+    wakeWordStatus.wakeToGreetingLatencyMs > 0
+      ? Math.round(wakeWordStatus.wakeToGreetingLatencyMs)
+      : 0;
+  const greetingBase =
+    rawGreeting ||
+    (wakeWordStatus.diagnosticStage === 'GREETING_COMPLETED' || commandMicReady
+      ? 'PLAYED'
+      : 'PENDING');
+  const greetingValue =
+    greetingBase === 'PLAYED' && latencyMs > 0 ? `PLAYED (${latencyMs} ms)` : greetingBase;
+
+  const rawGemini = (wakeWordStatus.geminiLiveStatus || '').trim().toUpperCase();
+  const geminiValue =
+    rawGemini ||
+    (geminiConnected
+      ? 'CONNECTED'
+      : wakeWordStatus.voiceState === 'CONNECTING' ||
+        wakeWordStatus.diagnosticStage === 'GEMINI_CONNECTING'
+      ? 'CONNECTING'
+      : wakeWordStatus.voiceState === 'ERROR' && lastErr.toLowerCase().includes('gemini')
+      ? 'ERROR'
+      : 'STANDBY');
+
+  const rawCmdMic = (wakeWordStatus.commandMicrophoneStatus || '').trim().toUpperCase();
+  const cmdMicValue =
+    rawCmdMic === 'READY' && !commandMicReady
+      ? 'STANDBY'
+      : rawCmdMic || (commandMicReady ? 'READY' : 'STANDBY');
+
+  const rawCmdExec = (wakeWordStatus.commandExecutionStatus || '').trim().toUpperCase();
+  const cmdSummary = (wakeWordStatus.lastCommandSummary || '').trim();
+  const cmdExecValue = rawCmdExec || 'IDLE';
+
+  return [
+    {
+      id: 'foreground_service',
+      label: 'Foreground Service',
+      value: fgValue,
+      tone: classifyDiagnosticTone(fgValue),
+    },
+    {
+      id: 'wake_microphone',
+      label: 'Wake Microphone',
+      value: wakeMicValue,
+      tone: classifyDiagnosticTone(wakeMicValue),
+      detail: wakeMicValue === 'ERROR' && !micPerm ? 'RECORD_AUDIO permission missing' : undefined,
+    },
+    {
+      id: 'acoustic_detection',
+      label: 'Acoustic Detection',
+      value: acousticValue,
+      tone: classifyDiagnosticTone(acousticValue),
+    },
+    {
+      id: 'speech_recognition',
+      label: 'Speech Recognition',
+      value: speechRecValue,
+      tone: classifyDiagnosticTone(speechRecValue),
+    },
+    {
+      id: 'last_transcript',
+      label: 'Last Recognized Transcript',
+      value: transcriptValue,
+      tone: transcript ? 'active' : 'muted',
+    },
+    {
+      id: 'wake_word_match',
+      label: 'Wake Word',
+      value: matchValue,
+      tone: classifyDiagnosticTone(matchValue),
+    },
+    {
+      id: 'assistant_activation',
+      label: 'Assistant Activation',
+      value: activationValue,
+      tone: classifyDiagnosticTone(activationValue),
+    },
+    {
+      id: 'greeting',
+      label: 'Greeting ("হ্যাঁ, বলো।")',
+      value: greetingValue,
+      tone: classifyDiagnosticTone(greetingBase),
+    },
+    {
+      id: 'gemini_live',
+      label: 'Gemini Live',
+      value: geminiValue,
+      tone: classifyDiagnosticTone(geminiValue),
+    },
+    {
+      id: 'command_microphone',
+      label: 'Command Microphone',
+      value: cmdMicValue,
+      tone: classifyDiagnosticTone(cmdMicValue),
+    },
+    {
+      id: 'command_execution',
+      label: 'Command Execution',
+      value: cmdExecValue,
+      tone: classifyDiagnosticTone(cmdExecValue),
+      detail:
+        cmdExecValue === 'FAILED' && lastErr
+          ? lastErr
+          : cmdSummary || undefined,
+    },
+  ];
 }
 
 export type CoreReactorStatusTone =

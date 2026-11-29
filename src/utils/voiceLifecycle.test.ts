@@ -7,6 +7,7 @@ import {
   decideAppLaunchWakeAction,
   deriveCoreReactorStatus,
   deriveVoiceLifecycleState,
+  deriveWakeDiagnosticsPanel,
   deriveWakeWordErrorReason,
   deriveWakeWordSectionState,
   evaluateWakeWordCandidate,
@@ -618,5 +619,144 @@ test('deriveCoreReactorStatus keeps web preview honest and synchronizes Android 
   assert.equal(foregroundListening.text, 'LISTENING TO JAAN...');
   assert.equal(foregroundListening.tone, 'listening');
 });
+
+test('WakeWordMatcher supports repeated "Johnny, Johnny" and "জনি জনি" cleanly without leaking remainder', () => {
+  const enRepeat = evaluateWakeWordCandidate('Johnny, Johnny', 0.92);
+  assert.equal(enRepeat.matched, true);
+  assert.equal(enRepeat.matchedAliasId, 'johnny_en');
+  assert.equal(enRepeat.remainingCommand, '');
+
+  const enRepeatWithCmd = evaluateWakeWordCandidate('Johnny Johnny open YouTube', 0.92);
+  assert.equal(enRepeatWithCmd.matched, true);
+  assert.equal(enRepeatWithCmd.matchedAliasId, 'johnny_en');
+  assert.equal(enRepeatWithCmd.remainingCommand, 'open youtube');
+
+  const bnRepeat = evaluateWakeWordCandidate('জনি জনি', 0.92);
+  assert.equal(bnRepeat.matched, true);
+  assert.equal(bnRepeat.matchedAliasId, 'johnny_bn');
+  assert.equal(bnRepeat.remainingCommand, '');
+
+  const bnRepeatWithCmd = evaluateWakeWordCandidate('জনি জনি ইউটিউব খোলো', 0.92);
+  assert.equal(bnRepeatWithCmd.matched, true);
+  assert.equal(bnRepeatWithCmd.matchedAliasId, 'johnny_bn');
+  assert.equal(bnRepeatWithCmd.remainingCommand, 'ইউটিউব খোলো');
+
+  assert.equal(stripWakePhraseFromCommand('Johnny, Johnny check weather'), 'check weather');
+  assert.equal(stripWakePhraseFromCommand('জনি জনি আজকের আবহাওয়া বলো'), 'আজকের আবহাওয়া বলো');
+});
+
+test('deriveWakeDiagnosticsPanel renders all 11 honest stages and never fabricates READY/ACTIVE when mic is inactive', () => {
+  // 1. Web preview without native bridge: all 11 rows present, none falsely READY or ACTIVE
+  const webRows = deriveWakeDiagnosticsPanel(null, false);
+  assert.equal(webRows.length, 11);
+  assert.equal(webRows.find((r) => r.id === 'foreground_service')?.value, 'STOPPED (APK ONLY)');
+  assert.equal(webRows.find((r) => r.id === 'wake_microphone')?.value, 'STOPPED');
+  assert.equal(webRows.find((r) => r.id === 'acoustic_detection')?.value, 'STOPPED');
+  assert.equal(webRows.find((r) => r.id === 'command_microphone')?.value, 'STANDBY');
+  for (const row of webRows) {
+    assert.notEqual(row.value, 'ACTIVE');
+    assert.notEqual(row.value, 'READY');
+  }
+
+  // 2. Missing mic permission NEVER shows READY/ACTIVE even if stale status claims otherwise
+  const noPermRows = deriveWakeDiagnosticsPanel(
+    {
+      wakeWordEnabled: true,
+      backgroundServiceRunning: true,
+      listening: false,
+      wakePhrase: 'Johnny',
+      voiceState: 'ERROR',
+      micPermissionGranted: false,
+      notificationPermissionGranted: true,
+      detectorEngine: 'on_device_two_stage_acoustic_gate',
+      lastDetectedAtMs: 0,
+      lastConfidence: 0,
+      lastError: 'RECORD_AUDIO missing',
+      wakeMicrophoneStatus: 'READY',
+      acousticDetectionStatus: 'ACTIVE',
+    },
+    true
+  );
+  assert.equal(noPermRows.find((r) => r.id === 'wake_microphone')?.value, 'ERROR');
+  assert.equal(noPermRows.find((r) => r.id === 'acoustic_detection')?.value, 'BLOCKED');
+
+  // 3. Full active wake -> greeting (measured ms) -> Gemini connected -> Command Mic ready -> Command success
+  const activeCmdRows = deriveWakeDiagnosticsPanel(
+    {
+      wakeWordEnabled: true,
+      backgroundServiceRunning: true,
+      listening: false,
+      backgroundCommandMode: true,
+      commandMicrophoneReady: true,
+      geminiConnected: true,
+      wakePhrase: 'Johnny',
+      voiceState: 'LISTENING',
+      diagnosticStage: 'COMMAND_MICROPHONE_READY',
+      micPermissionGranted: true,
+      notificationPermissionGranted: true,
+      detectorEngine: 'on_device_two_stage_acoustic_gate',
+      lastDetectedAtMs: Date.now(),
+      lastConfidence: 0.96,
+      lastError: '',
+      wakeMicrophoneStatus: 'PAUSED',
+      acousticDetectionStatus: 'PAUSED',
+      speechRecognitionStatus: 'READY',
+      lastRecognizedTranscript: 'Johnny, Johnny',
+      wakeWordMatchStatus: 'MATCHED',
+      assistantActivationStatus: 'SUCCESS',
+      greetingStatus: 'PLAYED',
+      wakeToGreetingLatencyMs: 142.4,
+      geminiLiveStatus: 'CONNECTED',
+      commandMicrophoneStatus: 'READY',
+      commandExecutionStatus: 'SUCCESS',
+      lastCommandSummary: 'create_reminder: completed',
+    },
+    true
+  );
+  assert.equal(activeCmdRows.find((r) => r.id === 'foreground_service')?.value, 'RUNNING');
+  assert.equal(activeCmdRows.find((r) => r.id === 'wake_microphone')?.value, 'PAUSED');
+  assert.equal(activeCmdRows.find((r) => r.id === 'last_transcript')?.value, '"Johnny, Johnny"');
+  assert.equal(activeCmdRows.find((r) => r.id === 'wake_word_match')?.value, 'MATCHED');
+  assert.equal(activeCmdRows.find((r) => r.id === 'assistant_activation')?.value, 'SUCCESS');
+  assert.equal(activeCmdRows.find((r) => r.id === 'greeting')?.value, 'PLAYED (142 ms)');
+  assert.equal(activeCmdRows.find((r) => r.id === 'gemini_live')?.value, 'CONNECTED');
+  assert.equal(activeCmdRows.find((r) => r.id === 'command_microphone')?.value, 'READY');
+  assert.equal(activeCmdRows.find((r) => r.id === 'command_execution')?.value, 'SUCCESS');
+  assert.equal(activeCmdRows.find((r) => r.id === 'command_execution')?.detail, 'create_reminder: completed');
+
+  // 4. Execution failure surfaces FAILED + concrete error reason
+  const failedCmdRows = deriveWakeDiagnosticsPanel(
+    {
+      wakeWordEnabled: true,
+      backgroundServiceRunning: true,
+      listening: false,
+      backgroundCommandMode: true,
+      commandMicrophoneReady: false,
+      geminiConnected: false,
+      wakePhrase: 'Johnny',
+      voiceState: 'ERROR',
+      micPermissionGranted: true,
+      notificationPermissionGranted: true,
+      detectorEngine: 'on_device_two_stage_acoustic_gate',
+      lastDetectedAtMs: Date.now(),
+      lastConfidence: 0.9,
+      lastError: 'POST_NOTIFICATIONS permission denied',
+      greetingStatus: 'FAILED',
+      geminiLiveStatus: 'ERROR',
+      commandMicrophoneStatus: 'ERROR',
+      commandExecutionStatus: 'FAILED',
+    },
+    true
+  );
+  assert.equal(failedCmdRows.find((r) => r.id === 'greeting')?.value, 'FAILED');
+  assert.equal(failedCmdRows.find((r) => r.id === 'gemini_live')?.value, 'ERROR');
+  assert.equal(failedCmdRows.find((r) => r.id === 'command_microphone')?.value, 'ERROR');
+  assert.equal(failedCmdRows.find((r) => r.id === 'command_execution')?.value, 'FAILED');
+  assert.equal(
+    failedCmdRows.find((r) => r.id === 'command_execution')?.detail,
+    'POST_NOTIFICATIONS permission denied'
+  );
+});
+
 
 

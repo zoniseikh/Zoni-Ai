@@ -195,7 +195,19 @@ data class WakeWordStatusSnapshot(
     val lastConfidence: Float = 0f,
     val lastVerificationLatencyMs: Double = 0.0,
     val lastError: String = "",
-    val backgroundCommandMode: Boolean = false
+    val backgroundCommandMode: Boolean = false,
+    val wakeMicrophoneStatus: String = "STOPPED",
+    val acousticDetectionStatus: String = "STOPPED",
+    val speechRecognitionStatus: String = "STANDBY",
+    val lastRecognizedTranscript: String = "",
+    val wakeWordMatchStatus: String = "WAITING",
+    val assistantActivationStatus: String = "STANDBY",
+    val greetingStatus: String = "PENDING",
+    val wakeToGreetingLatencyMs: Double = 0.0,
+    val geminiLiveStatus: String = "STANDBY",
+    val commandMicrophoneStatus: String = "STANDBY",
+    val commandExecutionStatus: String = "IDLE",
+    val lastCommandSummary: String = ""
 ) {
     fun toJson(): String = JSONObject()
         .put("wakeWordEnabled", wakeWordEnabled)
@@ -218,6 +230,18 @@ data class WakeWordStatusSnapshot(
         .put("lastVerificationLatencyMs", lastVerificationLatencyMs)
         .put("lastError", lastError)
         .put("backgroundCommandMode", backgroundCommandMode)
+        .put("wakeMicrophoneStatus", wakeMicrophoneStatus)
+        .put("acousticDetectionStatus", acousticDetectionStatus)
+        .put("speechRecognitionStatus", speechRecognitionStatus)
+        .put("lastRecognizedTranscript", lastRecognizedTranscript)
+        .put("wakeWordMatchStatus", wakeWordMatchStatus)
+        .put("assistantActivationStatus", assistantActivationStatus)
+        .put("greetingStatus", greetingStatus)
+        .put("wakeToGreetingLatencyMs", wakeToGreetingLatencyMs)
+        .put("geminiLiveStatus", geminiLiveStatus)
+        .put("commandMicrophoneStatus", commandMicrophoneStatus)
+        .put("commandExecutionStatus", commandExecutionStatus)
+        .put("lastCommandSummary", lastCommandSummary)
         .toString()
 }
 
@@ -239,7 +263,15 @@ object WakeWordMatcher {
     )
 
     private val JOHNNY_ALIAS_VARIANTS: List<AliasVariant> = listOf(
-        // Secondary multi-word phrases checked first so "Hey Johnny" / "হে জনি" match cleanly as secondary
+        // Repeated multi-word phrases checked first so "Johnny, Johnny" / "জনি জনি" never leak into remainingCommand
+        AliasVariant("johnny johnny", 1.00f, WakeWordAliasIds.JOHNNY_EN),
+        AliasVariant("johny johny", 0.96f, WakeWordAliasIds.JOHNNY_EN),
+        AliasVariant("jonny jonny", 0.96f, WakeWordAliasIds.JOHNNY_EN),
+        AliasVariant("জনি জনি", 1.00f, WakeWordAliasIds.JOHNNY_BN),
+        AliasVariant("জনী জনী", 0.98f, WakeWordAliasIds.JOHNNY_BN),
+        AliasVariant("জনি জনী", 0.98f, WakeWordAliasIds.JOHNNY_BN),
+        AliasVariant("জনী জনি", 0.98f, WakeWordAliasIds.JOHNNY_BN),
+        // Secondary multi-word phrases checked before single-word so "Hey Johnny" / "হে জনি" match cleanly
         AliasVariant("hey johnny", 1.00f, WakeWordAliasIds.HEY_JOHNNY_EN),
         AliasVariant("hey johny", 0.96f, WakeWordAliasIds.HEY_JOHNNY_EN),
         AliasVariant("hey jonny", 0.96f, WakeWordAliasIds.HEY_JOHNNY_EN),
@@ -256,7 +288,8 @@ object WakeWordMatcher {
     )
 
     private val DEFAULT_JOHNNY_PHRASES = setOf(
-        "johnny", "johny", "jonny", "জনি", "জনী",
+        "johnny", "johny", "jonny", "johnny johnny",
+        "জনি", "জনী", "জনি জনি", "জনী জনী",
         "hey johnny", "হে জনি", "হে জনী"
     )
 
@@ -747,6 +780,26 @@ class ZoniWakeWordEngine(
     var currentRecognitionMode: String = MODE_ON_DEVICE_OFFLINE
         private set
 
+    @Volatile
+    var wakeMicrophoneStatus: String = "STOPPED"
+        private set
+
+    @Volatile
+    var acousticDetectionStatus: String = "STOPPED"
+        private set
+
+    @Volatile
+    var speechRecognitionStatus: String = "STANDBY"
+        private set
+
+    @Volatile
+    var lastRecognizedTranscript: String = ""
+        private set
+
+    @Volatile
+    var wakeWordMatchStatus: String = "WAITING"
+        private set
+
     private var captureJob: Job? = null
     private var audioRecord: AudioRecord? = null
     private var speechRecognizer: SpeechRecognizer? = null
@@ -757,6 +810,7 @@ class ZoniWakeWordEngine(
     private var onErrorCallback: ((String) -> Unit)? = null
     private var onStateChangedCallback: ((listening: Boolean, recovering: Boolean, detail: String) -> Unit)? = null
     private var onDiagnosticStageCallback: ((stage: WakeDiagnosticStage, detail: String) -> Unit)? = null
+    private var onTelemetryChangedCallback: (() -> Unit)? = null
 
     private val _isListening = MutableStateFlow(false)
     val isListening: StateFlow<Boolean> = _isListening.asStateFlow()
@@ -771,6 +825,14 @@ class ZoniWakeWordEngine(
         listener: ((stage: WakeDiagnosticStage, detail: String) -> Unit)?
     ) {
         onDiagnosticStageCallback = listener
+    }
+
+    fun setTelemetryListener(listener: (() -> Unit)?) {
+        onTelemetryChangedCallback = listener
+    }
+
+    private fun notifyTelemetryChanged() {
+        onTelemetryChangedCallback?.invoke()
     }
 
     private fun emitDiagnostic(stage: WakeDiagnosticStage, detail: String = "", isError: Boolean = false) {
@@ -789,6 +851,9 @@ class ZoniWakeWordEngine(
         ) == PackageManager.PERMISSION_GRANTED
         if (!hasMic) {
             val err = "Microphone permission (RECORD_AUDIO) is required for wake-word listening."
+            wakeMicrophoneStatus = "ERROR"
+            acousticDetectionStatus = "BLOCKED"
+            notifyTelemetryChanged()
             emitDiagnostic(WakeDiagnosticStage.ERROR, "reason=record_audio_permission_missing", isError = true)
             onError(err)
             return false
@@ -802,11 +867,14 @@ class ZoniWakeWordEngine(
         this.isPausedForConversation = false
         this.isVerifyingPhrase = false
         this.offlineLanguagePackUnavailable = false
+        this.wakeWordMatchStatus = "WAITING"
 
         // Warm up the reusable SpeechRecognizer on main thread so first wake trigger has minimal latency
         mainHandler.post {
             if (isRunning && !isPausedForConversation) {
-                getOrCreatePersistentRecognizer(forceSystemFallback = false)
+                val sr = getOrCreatePersistentRecognizer(forceSystemFallback = false)
+                speechRecognitionStatus = if (sr != null) "READY" else "ERROR"
+                notifyTelemetryChanged()
             }
         }
 
@@ -816,10 +884,13 @@ class ZoniWakeWordEngine(
     override fun pauseForConversation() {
         isPausedForConversation = true
         _isListening.value = false
+        wakeMicrophoneStatus = "PAUSED"
+        acousticDetectionStatus = "PAUSED"
         recoveryJob?.cancel()
         recoveryJob = null
         stopAcousticRecorderOnly()
         destroyVerifierOnMain()
+        notifyTelemetryChanged()
     }
 
     override fun resumeAfterConversation() {
@@ -827,6 +898,7 @@ class ZoniWakeWordEngine(
         isPausedForConversation = false
         isVerifyingPhrase = false
         consecutiveRecoveryAttempts = 0
+        wakeWordMatchStatus = "WAITING"
         startAcousticGateLoop()
     }
 
@@ -835,6 +907,9 @@ class ZoniWakeWordEngine(
         isPausedForConversation = false
         isVerifyingPhrase = false
         _isListening.value = false
+        wakeMicrophoneStatus = "STOPPED"
+        acousticDetectionStatus = "STOPPED"
+        speechRecognitionStatus = "STANDBY"
         recoveryJob?.cancel()
         recoveryJob = null
         stopAcousticRecorderOnly()
@@ -866,6 +941,9 @@ class ZoniWakeWordEngine(
         recoveryJob?.cancel()
         val attempt = (++consecutiveRecoveryAttempts).coerceAtMost(MAX_MIC_RECOVERY_ATTEMPTS + 1)
         if (attempt > MAX_MIC_RECOVERY_ATTEMPTS) {
+            wakeMicrophoneStatus = "ERROR"
+            acousticDetectionStatus = "BLOCKED"
+            notifyTelemetryChanged()
             emitDiagnostic(
                 WakeDiagnosticStage.ERROR,
                 "reason=mic_recovery_exhausted attempts=$MAX_MIC_RECOVERY_ATTEMPTS",
@@ -878,6 +956,9 @@ class ZoniWakeWordEngine(
             return false
         }
         val backoffMs = WakeWordLifecycleGuard.computeMicRecoveryBackoffMs(attempt)
+        wakeMicrophoneStatus = "ERROR"
+        acousticDetectionStatus = "BLOCKED"
+        notifyTelemetryChanged()
         emitDiagnostic(
             WakeDiagnosticStage.RECONNECTING,
             "attempt=$attempt backoffMs=$backoffMs"
@@ -943,6 +1024,9 @@ class ZoniWakeWordEngine(
 
         if (isPhoneCallActive()) {
             _isListening.value = false
+            wakeMicrophoneStatus = "PAUSED"
+            acousticDetectionStatus = "BLOCKED"
+            notifyTelemetryChanged()
             emitDiagnostic(WakeDiagnosticStage.RECONNECTING, "reason=phone_call_active")
             onStateChangedCallback?.invoke(false, true, "Paused during active phone call — will resume automatically.")
             recoveryJob = scope.launch {
@@ -964,6 +1048,9 @@ class ZoniWakeWordEngine(
         )
         if (minBuf <= 0) {
             val err = "AudioRecord buffer initialization failed on this device (minBuf=$minBuf)."
+            wakeMicrophoneStatus = "ERROR"
+            acousticDetectionStatus = "BLOCKED"
+            notifyTelemetryChanged()
             emitDiagnostic(WakeDiagnosticStage.ERROR, "reason=audio_record_min_buffer_invalid minBuf=$minBuf", isError = true)
             onStateChangedCallback?.invoke(false, false, err)
             onErrorCallback?.invoke(err)
@@ -981,6 +1068,9 @@ class ZoniWakeWordEngine(
             recorder.startRecording()
             consecutiveRecoveryAttempts = 0
             _isListening.value = true
+            wakeMicrophoneStatus = "READY"
+            acousticDetectionStatus = "ACTIVE"
+            notifyTelemetryChanged()
             emitDiagnostic(
                 WakeDiagnosticStage.MICROPHONE_READY,
                 "source=$selectedSource sampleRate=$SAMPLE_RATE phrase=${config.wakePhrase} aliases=${config.enabledAliases.size}"
@@ -1158,6 +1248,8 @@ class ZoniWakeWordEngine(
             val recognizer = getOrCreatePersistentRecognizer(forceSystemFallback = allowOnlineFallback)
             if (recognizer == null) {
                 isVerifyingPhrase = false
+                speechRecognitionStatus = "ERROR"
+                notifyTelemetryChanged()
                 emitDiagnostic(WakeDiagnosticStage.ERROR, "reason=speech_recognizer_unavailable", isError = true)
                 onErrorCallback?.invoke("SpeechRecognizer is unavailable on this Android device.")
                 scope.launch {
@@ -1166,6 +1258,8 @@ class ZoniWakeWordEngine(
                 }
                 return@post
             }
+            speechRecognitionStatus = "READY"
+            notifyTelemetryChanged()
 
             val useOfflinePreference = speechRecognizerIsOnDevice && !allowOnlineFallback
             currentRecognitionMode = if (useOfflinePreference) {
@@ -1242,6 +1336,11 @@ class ZoniWakeWordEngine(
 
                 override fun onPartialResults(partialResults: Bundle?) {
                     val partials = partialResults?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION).orEmpty()
+                    val firstPartial = partials.firstOrNull()?.trim().orEmpty()
+                    if (firstPartial.isNotEmpty()) {
+                        lastRecognizedTranscript = firstPartial
+                        speechRecognitionStatus = "READY"
+                    }
                     for (candidate in partials) {
                         val res = WakeWordMatcher.evaluateCandidate(
                             rawTranscript = candidate,
@@ -1251,6 +1350,9 @@ class ZoniWakeWordEngine(
                         )
                         if (res.matched) {
                             mainHandler.removeCallbacks(timeoutRunnable)
+                            lastRecognizedTranscript = candidate.trim()
+                            wakeWordMatchStatus = "MATCHED"
+                            notifyTelemetryChanged()
                             val elapsedMs = ((System.nanoTime() - verifyStartNs).coerceAtLeast(0L)) / 1_000_000.0
                             handleMatchedWakeWord(res, elapsedMs, speakerSimilarity)
                             return
@@ -1326,10 +1428,13 @@ class ZoniWakeWordEngine(
                         error == SpeechRecognizer.ERROR_RECOGNIZER_BUSY ||
                         error == SpeechRecognizer.ERROR_AUDIO
                     if (fatalRecognizerError) {
+                        speechRecognitionStatus = "ERROR"
                         destroyVerifierOnMain()
                     } else {
                         cancelVerifierSessionOnly()
                     }
+                    wakeWordMatchStatus = "NOT_MATCHED"
+                    notifyTelemetryChanged()
                     emitDiagnostic(
                         WakeDiagnosticStage.WAKE_WORD_REJECTED,
                         "reason=recognizer_error_$error locale=$activeLocale"
@@ -1394,6 +1499,8 @@ class ZoniWakeWordEngine(
                 try { writePipeEnd?.close() } catch (_: Exception) {}
                 mainHandler.removeCallbacks(timeoutRunnable)
                 Log.w(TAG, "Verifier startListening failed: ${e.message}")
+                speechRecognitionStatus = "ERROR"
+                notifyTelemetryChanged()
                 emitDiagnostic(WakeDiagnosticStage.ERROR, "reason=verifier_start_failed", isError = true)
                 destroyVerifierOnMain()
                 isVerifyingPhrase = false
@@ -1434,8 +1541,16 @@ class ZoniWakeWordEngine(
             }
         }
 
+        val topTranscript = matches.firstOrNull()?.trim().orEmpty()
+        if (topTranscript.isNotEmpty()) {
+            lastRecognizedTranscript = topTranscript
+            speechRecognitionStatus = "READY"
+        }
+
         val winner = matchedResult
         if (winner != null) {
+            wakeWordMatchStatus = "MATCHED"
+            notifyTelemetryChanged()
             handleMatchedWakeWord(winner, elapsedMs, speakerSimilarity)
         } else {
             cancelVerifierSessionOnly()
@@ -1456,6 +1571,8 @@ class ZoniWakeWordEngine(
                 return
             }
 
+            wakeWordMatchStatus = "NOT_MATCHED"
+            notifyTelemetryChanged()
             emitDiagnostic(
                 WakeDiagnosticStage.WAKE_WORD_REJECTED,
                 "reason=$firstRejectReason candidateCount=${matches.size}"
@@ -1480,7 +1597,11 @@ class ZoniWakeWordEngine(
         isPausedForConversation = true
         isVerifyingPhrase = false
         _isListening.value = false
+        wakeMicrophoneStatus = "PAUSED"
+        acousticDetectionStatus = "PAUSED"
+        wakeWordMatchStatus = "MATCHED"
         destroyVerifierOnMain()
+        notifyTelemetryChanged()
 
         emitDiagnostic(
             WakeDiagnosticStage.WAKE_WORD_MATCHED,

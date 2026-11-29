@@ -17,6 +17,7 @@ import {
   DEFAULT_WAKE_WORD_ALIASES,
   DEFAULT_WAKE_WORD_CONFIG,
   WAKE_WORD_ALIAS_CATALOG,
+  deriveWakeDiagnosticsPanel,
   deriveWakeWordErrorReason,
   deriveWakeWordSectionState,
   type WakeWordAliasId,
@@ -772,6 +773,7 @@ export const ZoniSettingsModal: React.FC<ZoniSettingsModalProps> = ({
             const commandMicReady = Boolean(wakeWordStatus?.commandMicrophoneReady);
             const geminiBgConnected = Boolean(wakeWordStatus?.geminiConnected);
             const diagnosticStage = wakeWordStatus?.diagnosticStage || 'IDLE';
+            const diagnosticRows = deriveWakeDiagnosticsPanel(wakeWordStatus, bridgeConnected);
             return (
           <section
             data-testid="wake-word-settings-section"
@@ -927,6 +929,57 @@ export const ZoniSettingsModal: React.FC<ZoniSettingsModalProps> = ({
                   ? `"${resolvedSavedPhrase}" (${activeAliases.length}/4 aliases saved)`
                   : 'DETECTOR INACTIVE'}
               </span>
+            </div>
+
+            {/* 11-Stage Live Voice Pipeline Diagnostics (Honest Real-Time Status) */}
+            <div
+              data-testid="wake-diagnostics-panel"
+              className="rounded-lg bg-slate-950/80 border border-cyan-500/20 p-2.5 space-y-1.5"
+            >
+              <div className="flex items-center justify-between gap-2 pb-1 border-b border-cyan-500/15">
+                <span className="text-[10px] text-cyan-300 uppercase tracking-wider font-bold flex items-center gap-1.5">
+                  <Activity className="w-3.5 h-3.5 text-cyan-400" />
+                  <span>LIVE PIPELINE DIAGNOSTICS</span>
+                </span>
+                <span className="text-[9px] text-slate-400">
+                  {bridgeConnected ? 'ANDROID NATIVE TELEMETRY' : 'WEB PREVIEW (NO NATIVE MIC)'}
+                </span>
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5">
+                {diagnosticRows.map((row) => {
+                  const valueColor =
+                    row.tone === 'ok'
+                      ? 'text-emerald-400'
+                      : row.tone === 'active'
+                      ? 'text-cyan-300'
+                      : row.tone === 'warn'
+                      ? 'text-amber-300'
+                      : row.tone === 'error'
+                      ? 'text-rose-400'
+                      : 'text-slate-400';
+                  return (
+                    <div
+                      key={row.id}
+                      data-testid={`wake-diag-${row.id}`}
+                      className={`px-2 py-1.5 rounded bg-slate-900/70 border border-slate-800/80 flex flex-col gap-0.5 ${
+                        row.id === 'command_execution' ? 'sm:col-span-2' : ''
+                      }`}
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-[10px] text-slate-400 truncate">{row.label}:</span>
+                        <span className={`text-[10px] font-bold text-right truncate ${valueColor}`}>
+                          {row.value}
+                        </span>
+                      </div>
+                      {row.detail && (
+                        <span className="text-[9px] text-slate-400 font-sans truncate">
+                          {row.detail}
+                        </span>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
             </div>
 
             {/* Individual Wake Phrase Alias Toggles (Primary: Johnny / জনি, Secondary: Hey Johnny / হে জনি) */}
@@ -1111,9 +1164,10 @@ export const ZoniSettingsModal: React.FC<ZoniSettingsModalProps> = ({
 
             <p className="text-[10px] font-sans text-slate-400 leading-relaxed">
               On-device wake word detection listens locally only for &ldquo;{resolvedSavedPhrase}&rdquo;
-              (Johnny / জনি / Hey Johnny / হে জনি) with a persistent Android microphone notification and
-              never streams ambient audio to Gemini until triggered. On Android 12–14+, disable battery
-              optimization for reliable background uptime.
+              (Johnny / জনি / Hey Johnny / হে জনি / Johnny, Johnny / জনি জনি) with a visible Android
+              microphone notification and never streams ambient audio to Gemini until triggered. Screen-off
+              operation depends on Android OS battery optimization settings, OEM background restrictions,
+              and will stop if Android force-stops the app.
             </p>
           </section>
             );

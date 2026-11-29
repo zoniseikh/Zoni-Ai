@@ -390,6 +390,13 @@ object VoiceCommandActionMapper {
             is VoiceCommand.EndActiveCall -> build(AllowedActionType.END_ACTIVE_CALL)
             is VoiceCommand.ToggleFlashlight -> build(AllowedActionType.FLASHLIGHT_CONTROL, mapOf("enable" to cmd.enable.toString()))
             is VoiceCommand.OpenSettings -> build(AllowedActionType.OPEN_SYSTEM_SETTINGS, mapOf("target" to cmd.label))
+            is VoiceCommand.CreateReminder -> build(
+                AllowedActionType.CREATE_REMINDER,
+                buildMap<String, String> {
+                    put("note", cmd.note)
+                    if (cmd.timeLabel.isNotBlank()) put("time", cmd.timeLabel)
+                }
+            )
             else -> null
         }
     }

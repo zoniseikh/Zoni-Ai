@@ -253,4 +253,80 @@ class WakeWordAndCallControlTest {
             assertFalse(req!!.requiresConfirmation)
         }
     }
+
+    @Test
+    fun wakeWordMatcherSupportsRepeatedJohnnyAndBengaliPhrasesWithoutLeakingRemainder() {
+        val enRepeat = WakeWordMatcher.evaluateCandidate("Johnny, Johnny", 0.92f)
+        assertTrue(enRepeat.matched)
+        assertEquals(WakeWordAliasIds.JOHNNY_EN, enRepeat.matchedAliasId)
+        assertEquals("", enRepeat.remainingCommand)
+
+        val enRepeatWithCmd = WakeWordMatcher.evaluateCandidate("Johnny Johnny open YouTube", 0.92f)
+        assertTrue(enRepeatWithCmd.matched)
+        assertEquals("open youtube", enRepeatWithCmd.remainingCommand)
+
+        val bnRepeat = WakeWordMatcher.evaluateCandidate("জনি জনি", 0.92f)
+        assertTrue(bnRepeat.matched)
+        assertEquals(WakeWordAliasIds.JOHNNY_BN, bnRepeat.matchedAliasId)
+        assertEquals("", bnRepeat.remainingCommand)
+
+        val bnRepeatWithCmd = WakeWordMatcher.evaluateCandidate("জনি জনি ইউটিউব খোলো", 0.92f)
+        assertTrue(bnRepeatWithCmd.matched)
+        assertEquals("ইউটিউব খোলো", bnRepeatWithCmd.remainingCommand)
+
+        // Duplicate wake prevention during cooldown window
+        val now = 10_000L
+        val dup = WakeWordMatcher.evaluateCandidate("Johnny", 0.95f, WakeWordConfig(), lastTriggerAtMs = now - 500L, nowMs = now)
+        assertFalse(dup.matched)
+        assertEquals("cooldown_active", dup.rejectedReason)
+
+        // Unrelated conversation must be rejected
+        assertFalse(WakeWordMatcher.evaluateCandidate("আজকের আবহাওয়া খুব সুন্দর", 0.95f).matched)
+        assertFalse(WakeWordMatcher.evaluateCandidate("Good morning everyone how are you", 0.95f).matched)
+    }
+
+    @Test
+    fun commandDispatcherParsesBengaliAndEnglishRemindersTasksAndSafeAppGuard() {
+        // Bengali generic reminder -> CreateReminder with blank note so assistant asks follow-up instead of faking
+        val genericReminder = dispatcher.parseCommand("একটা Reminder তৈরি করো।")
+        assertTrue(genericReminder is VoiceCommand.CreateReminder)
+        assertEquals("", (genericReminder as VoiceCommand.CreateReminder).note)
+
+        // Detailed Bengali reminder
+        val bnReminder = dispatcher.parseCommand("ওষুধ খাওয়ার একটা রিমাইন্ডার তৈরি করো")
+        assertTrue(bnReminder is VoiceCommand.CreateReminder)
+        assertTrue((bnReminder as VoiceCommand.CreateReminder).note.isNotBlank())
+
+        // English reminder with time
+        val enReminder = dispatcher.parseCommand("Remind me to call mom at 7 PM")
+        assertTrue(enReminder is VoiceCommand.CreateReminder)
+        assertEquals("call mom", (enReminder as VoiceCommand.CreateReminder).note.lowercase())
+        assertEquals("7 pm", enReminder.timeLabel.lowercase())
+
+        // Upcoming tasks in Bengali and English
+        assertTrue(dispatcher.parseCommand("আমার পরবর্তী কাজগুলো বলো।") is VoiceCommand.ListUpcomingTasks)
+        assertTrue(dispatcher.parseCommand("What are my upcoming tasks?") is VoiceCommand.ListUpcomingTasks)
+
+        // Generic "open an app" asks which app instead of searching literally for "একটি অ্যাপ"
+        val genericOpen = dispatcher.parseCommand("একটি অ্যাপ খোলো।")
+        assertTrue(genericOpen is VoiceCommand.OpenApp)
+        assertEquals("", (genericOpen as VoiceCommand.OpenApp).appQuery)
+
+        // Specific app still resolves properly
+        val ytOpen = dispatcher.parseCommand("ইউটিউব খোলো")
+        assertTrue(ytOpen is VoiceCommand.OpenApp)
+        assertEquals("youtube", (ytOpen as VoiceCommand.OpenApp).appQuery.lowercase())
+
+        // Permission validation check for CREATE_REMINDER and disallowed action rejection
+        val (remReq, remErr) = ActionProtocolValidator.validate("create_reminder", mapOf("note" to "Drink water"))
+        assertNull(remErr)
+        assertNotNull(remReq)
+        assertTrue(remReq!!.requiredPermissions.contains("POST_NOTIFICATIONS"))
+
+        val (blockedReq, blockedErr) = ActionProtocolValidator.validate("run_shell_command", mapOf("cmd" to "rm -rf /"))
+        assertNull(blockedReq)
+        assertNotNull(blockedErr)
+        assertFalse(blockedErr!!.success)
+        assertEquals("action_not_allowlisted", blockedErr.failureReason)
+    }
 }

@@ -27,6 +27,8 @@ sealed class VoiceCommand {
     data class EndActiveCall(val rawText: String) : VoiceCommand()
     data class ToggleFlashlight(val enable: Boolean) : VoiceCommand()
     data class OpenSettings(val settingsAction: String, val label: String) : VoiceCommand()
+    data class CreateReminder(val note: String, val timeLabel: String = "") : VoiceCommand()
+    data class ListUpcomingTasks(val rawText: String) : VoiceCommand()
     data class ScreenQuery(val question: String) : VoiceCommand()
     data class SwitchLanguage(val languageCode: String, val label: String) : VoiceCommand()
     data class StopCommandMode(val rawText: String) : VoiceCommand()

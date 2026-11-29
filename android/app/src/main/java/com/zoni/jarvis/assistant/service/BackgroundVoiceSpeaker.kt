@@ -41,10 +41,19 @@ class BackgroundVoiceSpeaker(private val context: Context) {
     @Volatile
     private var isReleased: Boolean = false
 
+    private data class QueuedSpeakRequest(
+        val text: String,
+        val preferredLocale: Locale?,
+        val timeoutMs: Long,
+        val onPlaybackStarted: (() -> Unit)?,
+        val onFinished: (Boolean, String) -> Unit
+    )
+
     private var focusRequest: AudioFocusRequest? = null
-    private val pendingCallbacks = ConcurrentHashMap<String, () -> Unit>()
+    private val pendingStartCallbacks = ConcurrentHashMap<String, () -> Unit>()
+    private val pendingCallbacks = ConcurrentHashMap<String, (Boolean, String) -> Unit>()
     private val pendingTimeouts = ConcurrentHashMap<String, Runnable>()
-    private var queuedPendingSpeak: Triple<String, Locale?, () -> Unit>? = null
+    private var queuedPendingSpeak: QueuedSpeakRequest? = null
 
     private val speechAttributes: AudioAttributes = AudioAttributes.Builder()
         .setUsage(AudioAttributes.USAGE_ASSISTANT)
@@ -75,7 +84,13 @@ class BackgroundVoiceSpeaker(private val context: Context) {
                             p
                         }
                         if (pending != null) {
-                            speakNowInternal(pending.first, pending.second, pending.third)
+                            speakNowInternal(
+                                text = pending.text,
+                                preferredLocale = pending.preferredLocale,
+                                onPlaybackStarted = pending.onPlaybackStarted,
+                                onFinished = pending.onFinished,
+                                timeoutMs = pending.timeoutMs
+                            )
                         }
                     } else {
                         Log.w(TAG, "TextToSpeech initialization failed with status=$status")
@@ -85,7 +100,7 @@ class BackgroundVoiceSpeaker(private val context: Context) {
                             queuedPendingSpeak = null
                             p
                         }
-                        pending?.third?.invoke()
+                        pending?.onFinished?.invoke(false, "tts_init_failed_$status")
                     }
                 }
             } catch (e: Exception) {
@@ -96,7 +111,7 @@ class BackgroundVoiceSpeaker(private val context: Context) {
                     queuedPendingSpeak = null
                     p
                 }
-                pending?.third?.invoke()
+                pending?.onFinished?.invoke(false, "tts_constructor_error")
             }
         }
     }
@@ -112,30 +127,57 @@ class BackgroundVoiceSpeaker(private val context: Context) {
         timeoutMs: Long = DEFAULT_UTTERANCE_TIMEOUT_MS,
         onFinished: () -> Unit
     ) {
+        speakWithStatus(
+            text = text,
+            preferredLocale = preferredLocale,
+            timeoutMs = timeoutMs,
+            onPlaybackStarted = null,
+            onFinished = { _, _ -> onFinished() }
+        )
+    }
+
+    /**
+     * Speaks [text] and reports exact playback start (`onPlaybackStarted`) for real
+     * wake-to-greeting latency measurement, plus honest completion (`played = true` only on
+     * verified `UtteranceProgressListener.onDone`, otherwise `played = false` with reason).
+     */
+    fun speakWithStatus(
+        text: String,
+        preferredLocale: Locale? = Locale("bn", "BD"),
+        timeoutMs: Long = DEFAULT_UTTERANCE_TIMEOUT_MS,
+        onPlaybackStarted: (() -> Unit)? = null,
+        onFinished: (played: Boolean, errorReason: String) -> Unit
+    ) {
         val cleanText = text.trim()
         val invoked = AtomicBoolean(false)
-        val safeCallback = {
+        val safeCallback: (Boolean, String) -> Unit = { played, reason ->
             if (invoked.compareAndSet(false, true)) {
                 abandonSpeechFocus()
-                onFinished()
+                onFinished(played, reason)
             }
         }
 
         if (isReleased || cleanText.isEmpty()) {
-            safeCallback()
+            safeCallback(false, if (isReleased) "tts_released" else "empty_text")
             return
         }
 
         if (!isInitialized) {
             synchronized(this) {
-                queuedPendingSpeak?.third?.invoke()
-                queuedPendingSpeak = Triple(cleanText, preferredLocale, safeCallback)
+                queuedPendingSpeak?.onFinished?.invoke(false, "tts_superseded")
+                queuedPendingSpeak = QueuedSpeakRequest(
+                    text = cleanText,
+                    preferredLocale = preferredLocale,
+                    timeoutMs = timeoutMs,
+                    onPlaybackStarted = onPlaybackStarted,
+                    onFinished = safeCallback
+                )
             }
             warmUp()
             // Guard against TTS engine never invoking OnInitListener on degraded devices
             mainHandler.postDelayed({
                 val stillQueued = synchronized(this) {
-                    if (queuedPendingSpeak?.third === safeCallback) {
+                    if (queuedPendingSpeak?.onFinished === safeCallback) {
                         queuedPendingSpeak = null
                         true
                     } else {
@@ -144,19 +186,20 @@ class BackgroundVoiceSpeaker(private val context: Context) {
                 }
                 if (stillQueued) {
                     Log.w(TAG, "TTS init timeout reached; proceeding without blocking command mode.")
-                    safeCallback()
+                    safeCallback(false, "tts_init_timeout")
                 }
             }, timeoutMs.coerceAtMost(INIT_TIMEOUT_MS))
             return
         }
 
-        speakNowInternal(cleanText, preferredLocale, safeCallback, timeoutMs)
+        speakNowInternal(cleanText, preferredLocale, onPlaybackStarted, safeCallback, timeoutMs)
     }
 
     fun stop() {
         synchronized(this) {
             queuedPendingSpeak = null
         }
+        pendingStartCallbacks.clear()
         val callbacks = pendingCallbacks.values.toList()
         pendingCallbacks.clear()
         pendingTimeouts.values.forEach { mainHandler.removeCallbacks(it) }
@@ -168,7 +211,7 @@ class BackgroundVoiceSpeaker(private val context: Context) {
         abandonSpeechFocus()
         callbacks.forEach { cb ->
             try {
-                cb.invoke()
+                cb.invoke(false, "tts_stopped")
             } catch (_: Exception) {
             }
         }
@@ -205,20 +248,26 @@ class BackgroundVoiceSpeaker(private val context: Context) {
             engine.setPitch(1.02f)
             selectBestLanguage(engine, preferredLocale)
             engine.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
-                override fun onStart(utteranceId: String?) = Unit
+                override fun onStart(utteranceId: String?) {
+                    if (utteranceId == null) return
+                    val startCb = pendingStartCallbacks.remove(utteranceId)
+                    if (startCb != null) {
+                        mainHandler.post { startCb.invoke() }
+                    }
+                }
 
                 override fun onDone(utteranceId: String?) {
-                    completeUtterance(utteranceId)
+                    completeUtterance(utteranceId, played = true, errorReason = "")
                 }
 
                 @Deprecated("Deprecated in Java")
                 override fun onError(utteranceId: String?) {
-                    completeUtterance(utteranceId)
+                    completeUtterance(utteranceId, played = false, errorReason = "tts_error")
                 }
 
                 override fun onError(utteranceId: String?, errorCode: Int) {
                     Log.w(TAG, "TTS utterance error code=$errorCode id=$utteranceId")
-                    completeUtterance(utteranceId)
+                    completeUtterance(utteranceId, played = false, errorReason = "tts_error_$errorCode")
                 }
             })
         } catch (e: Exception) {
@@ -249,21 +298,25 @@ class BackgroundVoiceSpeaker(private val context: Context) {
     private fun speakNowInternal(
         text: String,
         preferredLocale: Locale?,
-        onFinished: () -> Unit,
+        onPlaybackStarted: (() -> Unit)?,
+        onFinished: (Boolean, String) -> Unit,
         timeoutMs: Long = DEFAULT_UTTERANCE_TIMEOUT_MS
     ) {
         val engine = tts
         if (engine == null || !isInitialized || isReleased) {
-            onFinished()
+            onFinished(false, "tts_not_initialized")
             return
         }
 
         val utteranceId = "zoni_bg_${UUID.randomUUID().toString().take(8)}"
         pendingCallbacks[utteranceId] = onFinished
+        if (onPlaybackStarted != null) {
+            pendingStartCallbacks[utteranceId] = onPlaybackStarted
+        }
 
         val timeoutRunnable = Runnable {
             Log.w(TAG, "TTS utterance timed out after ${timeoutMs}ms (id=$utteranceId)")
-            completeUtterance(utteranceId)
+            completeUtterance(utteranceId, played = false, errorReason = "tts_timeout")
         }
         pendingTimeouts[utteranceId] = timeoutRunnable
         mainHandler.postDelayed(timeoutRunnable, timeoutMs)
@@ -279,20 +332,21 @@ class BackgroundVoiceSpeaker(private val context: Context) {
             val result = engine.speak(text, TextToSpeech.QUEUE_FLUSH, params, utteranceId)
             if (result != TextToSpeech.SUCCESS) {
                 Log.w(TAG, "TTS speak returned error status=$result")
-                completeUtterance(utteranceId)
+                completeUtterance(utteranceId, played = false, errorReason = "tts_speak_failed_$result")
             }
         } catch (e: Exception) {
             Log.w(TAG, "TTS speak exception: ${e.message}")
-            completeUtterance(utteranceId)
+            completeUtterance(utteranceId, played = false, errorReason = "tts_speak_exception")
         }
     }
 
-    private fun completeUtterance(utteranceId: String?) {
+    private fun completeUtterance(utteranceId: String?, played: Boolean, errorReason: String) {
         if (utteranceId == null) return
+        pendingStartCallbacks.remove(utteranceId)
         pendingTimeouts.remove(utteranceId)?.let { mainHandler.removeCallbacks(it) }
         val cb = pendingCallbacks.remove(utteranceId)
         if (cb != null) {
-            mainHandler.post { cb.invoke() }
+            mainHandler.post { cb.invoke(played, errorReason) }
         }
     }
 
