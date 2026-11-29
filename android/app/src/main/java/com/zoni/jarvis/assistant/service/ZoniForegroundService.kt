@@ -876,7 +876,7 @@ class ZoniForegroundService : Service() {
         val clean = commandText.trim()
         if (clean.isEmpty()) return
         if (BackgroundCommandPolicy.isStopCommandModePhrase(clean)) {
-            exitBackgroundCommandModeToWakeWord(reason = "stop_phrase_in_wake_tail")
+            speakStopAckAndReturnToWakeWord(reason = "stop_phrase_in_wake_tail")
             return
         }
         serviceScope.launch {
@@ -939,15 +939,15 @@ class ZoniForegroundService : Service() {
                     logDiagnostic(WakeDiagnosticStage.COMMAND_RECEIVED, "turnId=${event.turnId} chars=${merged.length}")
                 }
 
-                // Immediate stop-phrase exit ("ধন্যবাদ জনি" / "ধন্যবাদ জোনি" / "Stop Listening")
+                // Immediate stop-phrase exit ("ধন্যবাদ জনি" / "ঘুমাও জনি" / "Stop Listening") -> speaks "ঠিক আছে।" then returns to wake word
                 if (BackgroundCommandPolicy.isStopCommandModePhrase(merged)) {
                     val now = System.currentTimeMillis()
                     if (now - lastHandledStopAtMs > 1200L) {
                         lastHandledStopAtMs = now
                         pendingCommandDebounceJob?.cancel()
-                        Log.i(TAG, "Stop phrase detected in background command mode: returning to wake word.")
+                        Log.i(TAG, "Stop phrase detected in background command mode: speaking ঠিক আছে and returning to wake word.")
                         serviceHandler.post {
-                            exitBackgroundCommandModeToWakeWord(reason = "stop_phrase")
+                            speakStopAckAndReturnToWakeWord(reason = "stop_phrase")
                         }
                     }
                     return
@@ -1149,7 +1149,7 @@ class ZoniForegroundService : Service() {
         val parsedDirect = commandDispatcher.parseCommand(clean)
         if (parsedDirect is VoiceCommand.StopCommandMode) {
             serviceHandler.post {
-                exitBackgroundCommandModeToWakeWord(reason = "dispatcher_stop_command")
+                speakStopAckAndReturnToWakeWord(reason = "dispatcher_stop_command")
             }
             return true
         }
@@ -1188,6 +1188,11 @@ class ZoniForegroundService : Service() {
 
         // Direct upcoming tasks / reminders listing from permanent local memory
         if (parsedDirect is VoiceCommand.ListUpcomingTasks) {
+            logDiagnostic(WakeDiagnosticStage.EXECUTING_ACTION, "action=list_upcoming_tasks")
+            updateSnapshot(
+                voiceState = VoiceLifecycleState.PROCESSING,
+                diagnosticStage = WakeDiagnosticStage.EXECUTING_ACTION.name
+            )
             val settings = preferences.getUserSettingsSync()
             val isBn = settings.activeLanguage == SupportedLanguage.BENGALI
             val activeTasks = memoryRepo?.loadTopMemories(40)
@@ -1208,7 +1213,9 @@ class ZoniForegroundService : Service() {
                     "Your upcoming tasks are: $itemsText"
                 }
             }
+            logDiagnostic(WakeDiagnosticStage.ACTION_COMPLETED, "action=list_upcoming_tasks count=${activeTasks.size}")
             updateSnapshot(
+                diagnosticStage = WakeDiagnosticStage.ACTION_COMPLETED.name,
                 commandExecutionStatus = "SUCCESS",
                 lastCommandSummary = "upcoming_tasks (${activeTasks.size} found)",
                 lastError = ""
@@ -1227,7 +1234,9 @@ class ZoniForegroundService : Service() {
             LocalRouteDecisionKind.BLOCKED_UNSAFE -> {
                 val msg = finalRoute.blockedReason
                     ?: "এই কাজটির জন্য সরাসরি অনুমোদন প্রয়োজন।"
+                logDiagnostic(WakeDiagnosticStage.ERROR, "reason=authorization_required", isError = true)
                 updateSnapshot(
+                    diagnosticStage = WakeDiagnosticStage.ERROR.name,
                     commandExecutionStatus = "FAILED",
                     lastCommandSummary = "blocked: authorization_required",
                     lastError = msg
@@ -1239,12 +1248,15 @@ class ZoniForegroundService : Service() {
 
             LocalRouteDecisionKind.LOCAL_DATETIME -> {
                 val dt = finalRoute.dateTimeQuery ?: return false
+                logDiagnostic(WakeDiagnosticStage.EXECUTING_ACTION, "action=datetime_${dt.name.lowercase()}")
                 val reply = when (dt) {
                     BengaliDateTimeEngine.DateTimeQueryType.TIME -> BengaliDateTimeEngine.formatBengaliSpokenTime()
                     BengaliDateTimeEngine.DateTimeQueryType.DATE -> BengaliDateTimeEngine.formatBengaliDate()
                     BengaliDateTimeEngine.DateTimeQueryType.WEEKDAY -> BengaliDateTimeEngine.formatBengaliWeekday()
                 }
+                logDiagnostic(WakeDiagnosticStage.ACTION_COMPLETED, "action=datetime_${dt.name.lowercase()}")
                 updateSnapshot(
+                    diagnosticStage = WakeDiagnosticStage.ACTION_COMPLETED.name,
                     commandExecutionStatus = "SUCCESS",
                     lastCommandSummary = "datetime_${dt.name.lowercase()}",
                     lastError = ""
@@ -1289,6 +1301,11 @@ class ZoniForegroundService : Service() {
                 }
 
                 val typedReq = VoiceCommandActionMapper.toTypedActionRequest(cmd) ?: return false
+                logDiagnostic(WakeDiagnosticStage.EXECUTING_ACTION, "action=${typedReq.actionType.toolName}")
+                updateSnapshot(
+                    voiceState = VoiceLifecycleState.PROCESSING,
+                    diagnosticStage = WakeDiagnosticStage.EXECUTING_ACTION.name
+                )
                 val result = withContext(Dispatchers.IO) {
                     hardwareController.deviceActionExecutor.executeTypedAction(typedReq)
                 }
@@ -1304,19 +1321,33 @@ class ZoniForegroundService : Service() {
                         sourceConversationId = activeBackgroundConversationId
                     )
                 }
+                val finalStage = if (result.success) {
+                    WakeDiagnosticStage.ACTION_COMPLETED
+                } else {
+                    WakeDiagnosticStage.ERROR
+                }
+                logDiagnostic(finalStage, "action=${typedReq.actionType.toolName} status=${result.status}", isError = !result.success)
+                val spokenResultMessage = if (!result.success && result.requiredPermissions.isNotEmpty() && result.message.isBlank()) {
+                    val permList = result.requiredPermissions.joinToString(", ")
+                    if (isBn) "এই কাজটি করতে $permList অনুমতি প্রয়োজন। অনুগ্রহ করে সেটিংস থেকে অনুমতি দিন।"
+                    else "Permission required ($permList) before I can complete this action."
+                } else {
+                    result.message
+                }
                 updateSnapshot(
+                    diagnosticStage = finalStage.name,
                     commandExecutionStatus = if (result.success) "SUCCESS" else "FAILED",
                     lastCommandSummary = "${typedReq.actionType.toolName}: ${result.status}",
-                    lastError = if (result.success) "" else (result.failureReason ?: result.message)
+                    lastError = if (result.success) "" else (result.failureReason ?: spokenResultMessage)
                 )
                 recordFrequentCommandSafe(clean)
                 persistTurnToLocalMemory(
                     userText = clean,
-                    assistantText = result.message,
+                    assistantText = spokenResultMessage,
                     commandName = typedReq.actionType.name.lowercase(),
                     executionStatus = if (result.success) "executed" else "failed"
                 )
-                suppressGeminiTurnAndSpeakOutcome(turnId, result.message)
+                suppressGeminiTurnAndSpeakOutcome(turnId, spokenResultMessage)
                 return true
             }
 
@@ -1325,10 +1356,22 @@ class ZoniForegroundService : Service() {
                 if (parsedDirect is VoiceCommand.AppSearchWorkflow) {
                     val typedReq = VoiceCommandActionMapper.toTypedActionRequest(parsedDirect)
                     if (typedReq != null) {
+                        logDiagnostic(WakeDiagnosticStage.EXECUTING_ACTION, "action=${typedReq.actionType.toolName}")
+                        updateSnapshot(
+                            voiceState = VoiceLifecycleState.PROCESSING,
+                            diagnosticStage = WakeDiagnosticStage.EXECUTING_ACTION.name
+                        )
                         val result = withContext(Dispatchers.IO) {
                             hardwareController.deviceActionExecutor.executeTypedAction(typedReq)
                         }
+                        val finalStage = if (result.success) {
+                            WakeDiagnosticStage.ACTION_COMPLETED
+                        } else {
+                            WakeDiagnosticStage.ERROR
+                        }
+                        logDiagnostic(finalStage, "action=${typedReq.actionType.toolName} status=${result.status}", isError = !result.success)
                         updateSnapshot(
+                            diagnosticStage = finalStage.name,
                             commandExecutionStatus = if (result.success) "SUCCESS" else "FAILED",
                             lastCommandSummary = "${typedReq.actionType.toolName}: ${result.status}",
                             lastError = if (result.success) "" else (result.failureReason ?: result.message)
@@ -1422,6 +1465,42 @@ class ZoniForegroundService : Service() {
             )
         } else {
             onOutcomeSpoken()
+        }
+    }
+
+    private fun speakStopAckAndReturnToWakeWord(reason: String) {
+        if (!isServiceRunning) return
+        val transition = BackgroundCommandPolicy.reduce(
+            backgroundMode,
+            BackgroundAssistantEvent.StopPhraseDetected
+        )
+        // Release command mic & Gemini live BEFORE speaking "ঠিক আছে।" so zero audio conflict occurs
+        teardownBackgroundLiveAndAudio()
+        logDiagnostic(WakeDiagnosticStage.RETURN_TO_WAKE_LISTENING, "reason=$reason ack=true")
+        updateSnapshot(
+            listening = false,
+            backgroundCommandMode = false,
+            commandMicrophoneReady = false,
+            commandMicrophoneStatus = "STANDBY",
+            geminiConnected = false,
+            geminiLiveStatus = "STANDBY",
+            voiceState = VoiceLifecycleState.SPEAKING,
+            diagnosticStage = WakeDiagnosticStage.RETURN_TO_WAKE_LISTENING.name
+        )
+        val farewell = transition.spokenFarewell ?: BackgroundCommandPolicy.STOP_ACK_PHRASE
+        val speaker = voiceSpeaker
+        if (speaker == null || preferences.getUserSettingsSync().voiceMuted) {
+            exitBackgroundCommandModeToWakeWord(reason = reason)
+            return
+        }
+        speaker.speak(
+            text = farewell,
+            preferredLocale = Locale("bn", "BD"),
+            timeoutMs = GREETING_TTS_TIMEOUT_MS
+        ) {
+            serviceHandler.postDelayed({
+                exitBackgroundCommandModeToWakeWord(reason = reason)
+            }, GREETING_ECHO_SETTLE_MS)
         }
     }
 

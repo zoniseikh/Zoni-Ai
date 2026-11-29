@@ -31,6 +31,7 @@ data class BackgroundModeTransition(
     val shouldOpenActivity: Boolean = false,
     val shouldPostWakeNotification: Boolean = false,
     val spokenGreeting: String? = null,
+    val spokenFarewell: String? = null,
     val shouldStartContinuousMic: Boolean = false,
     val shouldResumeWakeWord: Boolean = false,
     val shouldStopBackgroundLive: Boolean = false
@@ -59,6 +60,7 @@ enum class AppLaunchWakeAction {
 object BackgroundCommandPolicy {
 
     const val WAKE_RESPONSE_PHRASE: String = "হ্যাঁ, বলো।"
+    const val STOP_ACK_PHRASE: String = "ঠিক আছে।"
 
     /**
      * Pure deterministic policy deciding whether opening or resuming MainActivity should
@@ -126,6 +128,12 @@ object BackgroundCommandPolicy {
         "স্টপ লিসেনিং জোনি",
         "বাই জোনি",
         "বাই জনি",
+        "ঘুমাও জনি",
+        "ঘুমাও জোনি",
+        "ঘুমাও জনী",
+        "ঘুমাও জোনী",
+        "জনি ঘুমাও",
+        "জোনি ঘুমাও",
         // English stop phrases
         "stop listening",
         "stop listening johnny",
@@ -144,6 +152,9 @@ object BackgroundCommandPolicy {
         "johnny thank you",
         "bye johnny",
         "goodbye johnny",
+        "sleep johnny",
+        "johnny sleep",
+        "go to sleep johnny",
         "thank you zoni",
         "thank you zoni ai",
         "thanks zoni",
@@ -166,11 +177,11 @@ object BackgroundCommandPolicy {
 
     private val STOP_COMMAND_REGEX = Regex(
         "^(?:(?:ok|okay|alright|please|ঠিক\\s*আছে|আচ্ছা|ওকে)\\s+)?(?:" +
-            "(?:অনেক\\s+)?(?:ধন্যবাদ|থ্যাংক\\s*ইউ|থ্যাঙ্ক\\s*ইউ|থ্যাংকস)\\s+(?:জোনি|জনি|জোনী|জনী|জুনি|johnny|johny|zoni|joni)(?:\\s*(?:এআই|ai))?|" +
-            "(?:জোনি|জনি|johnny|zoni)\\s+(?:অনেক\\s+)?(?:ধন্যবাদ|শোনা\\s*বন্ধ\\s*করো?|কমান্ড\\s*মোড\\s*(?:বন্ধ|অফ)\\s*করো?|stop\\s+listening)|" +
+            "(?:অনেক\\s+)?(?:ধন্যবাদ|থ্যাংক\\s*ইউ|থ্যাঙ্ক\\s*ইউ|থ্যাংকস|ঘুমাও)\\s+(?:জোনি|জনি|জোনী|জনী|জুনি|johnny|johny|zoni|joni)(?:\\s*(?:এআই|ai))?|" +
+            "(?:জোনি|জনি|johnny|zoni)\\s+(?:অনেক\\s+)?(?:ধন্যবাদ|ঘুমাও|শোনা\\s*বন্ধ\\s*করো?|কমান্ড\\s*মোড\\s*(?:বন্ধ|অফ)\\s*করো?|stop\\s+listening|sleep)|" +
             "(?:শোনা\\s*বন্ধ\\s*করো?|কমান্ড\\s*মোড\\s*(?:বন্ধ|অফ)\\s*করো?|স্টপ\\s*লিসেনিং(?:\\s+(?:জোনি|জনি|johnny|zoni))?)|" +
             "(?:stop\\s+listening|stop\\s+command\\s+mode|exit\\s+command\\s+mode|close\\s+command\\s+mode|end\\s+command\\s+mode)(?:\\s+(?:johnny|johny|zoni|joni|zoni\\s+ai|please))?|" +
-            "(?:thank\\s+you|thanks|bye|goodbye)\\s+(?:johnny|johny|jonny|zoni|joni|zonie|zony)(?:\\s+ai)?|" +
+            "(?:thank\\s+you|thanks|bye|goodbye|sleep|go\\s+to\\s+sleep)\\s+(?:johnny|johny|jonny|zoni|joni|zonie|zony)(?:\\s+ai)?|" +
             "(?:धन्यवाद|शुक्रिया)\\s+(?:जॉनी|ज़ोनी|जोनी)|" +
             "(?:सुनना\\s*बंद\\s*करो|कमांड\\s*मोड\\s*बंद\\s*करो)" +
             ")$",
@@ -257,7 +268,23 @@ object BackgroundCommandPolicy {
                 }
             }
 
-            is BackgroundAssistantEvent.StopPhraseDetected,
+            is BackgroundAssistantEvent.StopPhraseDetected -> {
+                if (currentMode == BackgroundAssistantMode.STOPPED ||
+                    currentMode == BackgroundAssistantMode.PAUSED_FOR_FOREGROUND_APP
+                ) {
+                    BackgroundModeTransition(nextMode = currentMode)
+                } else {
+                    BackgroundModeTransition(
+                        nextMode = BackgroundAssistantMode.WAKE_WORD_LISTENING,
+                        shouldOpenActivity = false,
+                        shouldPostWakeNotification = false,
+                        spokenFarewell = STOP_ACK_PHRASE,
+                        shouldStopBackgroundLive = true,
+                        shouldResumeWakeWord = true
+                    )
+                }
+            }
+
             is BackgroundAssistantEvent.AudioFocusLostOrCallStarted,
             is BackgroundAssistantEvent.UnrecoverableBackgroundError -> {
                 if (currentMode == BackgroundAssistantMode.STOPPED ||

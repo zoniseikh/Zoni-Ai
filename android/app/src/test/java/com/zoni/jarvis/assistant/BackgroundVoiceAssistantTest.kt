@@ -27,6 +27,7 @@ class BackgroundVoiceAssistantTest {
     @Test
     fun wakeResponsePhraseMatchesExactBengaliRequirement() {
         assertEquals("হ্যাঁ, বলো।", BackgroundCommandPolicy.WAKE_RESPONSE_PHRASE)
+        assertEquals("ঠিক আছে।", BackgroundCommandPolicy.STOP_ACK_PHRASE)
     }
 
     @Test
@@ -70,10 +71,15 @@ class BackgroundVoiceAssistantTest {
 
         val afterStop = BackgroundCommandPolicy.reduce(mode, BackgroundAssistantEvent.StopPhraseDetected)
         assertEquals(BackgroundAssistantMode.WAKE_WORD_LISTENING, afterStop.nextMode)
+        assertEquals("ঠিক আছে।", afterStop.spokenFarewell)
         assertTrue("Background Gemini Live must stop on stop phrase", afterStop.shouldStopBackgroundLive)
         assertTrue("Wake word listening must resume on stop phrase", afterStop.shouldResumeWakeWord)
         assertFalse(afterStop.shouldOpenActivity)
         assertFalse(afterStop.shouldPostWakeNotification)
+
+        val afterCallInterrupt = BackgroundCommandPolicy.reduce(mode, BackgroundAssistantEvent.AudioFocusLostOrCallStarted)
+        assertEquals(BackgroundAssistantMode.WAKE_WORD_LISTENING, afterCallInterrupt.nextMode)
+        assertNull("Call/audio focus interruption must NOT speak stop farewell", afterCallInterrupt.spokenFarewell)
     }
 
     @Test
@@ -85,6 +91,12 @@ class BackgroundVoiceAssistantTest {
             "ধন্যবাদ জোনি।",
             "অনেক ধন্যবাদ জোনি",
             "ঠিক আছে ধন্যবাদ জনি",
+            "ঘুমাও জনি",
+            "ঘুমাও জোনি",
+            "ঘুমাও জনী",
+            "জনি ঘুমাও",
+            "sleep johnny",
+            "go to sleep johnny",
             "Stop Listening",
             "Stop Listening Johnny",
             "Johnny stop listening",
@@ -266,11 +278,13 @@ class BackgroundVoiceAssistantTest {
         val t4 = BackgroundCommandPolicy.reduce(t3.nextMode, BackgroundAssistantEvent.GeminiTurnCompleted)
         assertEquals(BackgroundAssistantMode.CONTINUOUS_COMMAND_MODE, t4.nextMode)
 
-        // Explicit Bengali/English stop phrase returns to WAKE_WORD_LISTENING
+        // Explicit Bengali/English stop phrase returns to WAKE_WORD_LISTENING with "ঠিক আছে।"
         assertTrue(BackgroundCommandPolicy.isStopCommandModePhrase("ধন্যবাদ জনি"))
+        assertTrue(BackgroundCommandPolicy.isStopCommandModePhrase("ঘুমাও জনি"))
         assertTrue(BackgroundCommandPolicy.isStopCommandModePhrase("Stop Listening"))
         val t5 = BackgroundCommandPolicy.reduce(t4.nextMode, BackgroundAssistantEvent.StopPhraseDetected)
         assertEquals(BackgroundAssistantMode.WAKE_WORD_LISTENING, t5.nextMode)
+        assertEquals("ঠিক আছে।", t5.spokenFarewell)
         assertTrue(t5.shouldResumeWakeWord)
         assertTrue(t5.shouldStopBackgroundLive)
     }

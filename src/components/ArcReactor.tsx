@@ -137,48 +137,56 @@ export const ArcReactor: React.FC<ArcReactorProps> = ({
       case 'listening':
         return {
           text: resolved.text,
+          tone: resolved.tone,
           color: 'text-amber-400 border-amber-500/50 bg-amber-950/40 shadow-[0_0_15px_rgba(245,158,11,0.4)]',
           icon: <Mic className="w-3.5 h-3.5 animate-pulse text-amber-400" />,
         };
       case 'speaking':
         return {
           text: resolved.text,
+          tone: resolved.tone,
           color: 'text-cyan-300 border-cyan-400/60 bg-cyan-950/40 shadow-[0_0_20px_rgba(6,182,212,0.5)]',
           icon: <Volume2 className="w-3.5 h-3.5 animate-bounce text-cyan-300" />,
         };
       case 'thinking':
         return {
           text: resolved.text,
+          tone: resolved.tone,
           color: 'text-pink-300 border-pink-500/60 bg-pink-950/40 shadow-[0_0_15px_rgba(236,72,153,0.4)]',
           icon: <Sparkles className="w-3.5 h-3.5 animate-spin text-pink-300" />,
         };
       case 'connecting':
         return {
           text: resolved.text,
+          tone: resolved.tone,
           color: 'text-blue-400 border-blue-500/50 bg-blue-950/40',
           icon: <Sparkles className="w-3.5 h-3.5 animate-spin text-blue-400" />,
         };
       case 'wake_listening':
         return {
           text: resolved.text,
+          tone: resolved.tone,
           color: 'text-emerald-300 border-emerald-500/50 bg-emerald-950/35 shadow-[0_0_15px_rgba(16,185,129,0.3)]',
           icon: <Radio className="w-3.5 h-3.5 animate-pulse text-emerald-400" />,
         };
       case 'reconnecting':
         return {
           text: resolved.text,
+          tone: resolved.tone,
           color: 'text-amber-300 border-amber-500/50 bg-amber-950/35',
           icon: <Sparkles className="w-3.5 h-3.5 animate-spin text-amber-300" />,
         };
       case 'error':
         return {
           text: resolved.text,
+          tone: resolved.tone,
           color: 'text-rose-400 border-rose-500/50 bg-rose-950/40',
           icon: <AlertCircle className="w-3.5 h-3.5 text-rose-400" />,
         };
       default:
         return {
           text: resolved.text,
+          tone: resolved.tone,
           color: 'text-cyan-400 border-cyan-500/30 bg-cyan-950/20',
           icon: <Heart className="w-3.5 h-3.5 text-pink-400 animate-pulse" />,
         };
@@ -248,10 +256,12 @@ export const ArcReactor: React.FC<ArcReactorProps> = ({
           <div className="relative mb-1">
             <Heart
               className={`w-9 h-9 sm:w-11 sm:h-11 transition-all duration-300 ${
-                state === 'speaking'
+                state === 'speaking' || status.tone === 'speaking'
                   ? 'text-pink-400 scale-110 drop-shadow-[0_0_15px_rgba(244,114,182,0.9)] animate-pulse'
-                  : state === 'listening'
+                  : state === 'listening' || status.tone === 'listening'
                   ? 'text-amber-400 scale-105 drop-shadow-[0_0_12px_rgba(245,158,11,0.8)] animate-pulse'
+                  : status.tone === 'wake_listening'
+                  ? 'text-emerald-400 drop-shadow-[0_0_12px_rgba(16,185,129,0.8)]'
                   : 'text-cyan-400 drop-shadow-[0_0_10px_rgba(6,182,212,0.8)]'
               }`}
             />
@@ -278,6 +288,7 @@ export const ArcReactor: React.FC<ArcReactorProps> = ({
       {/* Reactive State Badge */}
       <div className="mt-5 flex items-center justify-center z-20">
         <div
+          data-testid="arc-reactor-status-badge"
           className={`flex items-center gap-2 px-4 py-1.5 rounded-full border text-xs sm:text-sm font-hud font-semibold tracking-wider uppercase transition-all duration-300 ${status.color}`}
         >
           {status.icon}

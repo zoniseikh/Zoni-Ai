@@ -86,6 +86,8 @@ enum class WakeDiagnosticStage {
     GEMINI_CONNECTED,
     COMMAND_MICROPHONE_READY,
     COMMAND_RECEIVED,
+    EXECUTING_ACTION,
+    ACTION_COMPLETED,
     COMMAND_PROCESSED,
     RETURN_TO_WAKE_LISTENING,
     RECONNECTING,
@@ -1202,9 +1204,9 @@ class ZoniWakeWordEngine(
     }
 
     private fun buildVerificationLocaleOrder(cfg: WakeWordConfig): List<String> {
+        val hasBengaliChar = cfg.wakePhrase.any { it in '\u0980'..'\u09FF' }
         val isJohnnyDefault = WakeWordMatcher.isDefaultJohnnyConfig(cfg.wakePhrase)
         if (!isJohnnyDefault) {
-            val hasBengaliChar = cfg.wakePhrase.any { it in '\u0980'..'\u09FF' }
             return if (hasBengaliChar) listOf("bn-BD", "en-US") else listOf("en-US", "bn-BD")
         }
         val enEnabled = WakeWordAliasIds.JOHNNY_EN in cfg.enabledAliases ||
@@ -1212,10 +1214,10 @@ class ZoniWakeWordEngine(
         val bnEnabled = WakeWordAliasIds.JOHNNY_BN in cfg.enabledAliases ||
             WakeWordAliasIds.HEY_JOHNNY_BN in cfg.enabledAliases
         return when {
-            enEnabled && bnEnabled -> listOf("en-US", "bn-BD")
+            enEnabled && bnEnabled -> if (hasBengaliChar) listOf("bn-BD", "en-US") else listOf("en-US", "bn-BD")
             enEnabled -> listOf("en-US")
             bnEnabled -> listOf("bn-BD")
-            else -> listOf("en-US", "bn-BD")
+            else -> if (hasBengaliChar) listOf("bn-BD", "en-US") else listOf("en-US", "bn-BD")
         }
     }
 
@@ -1600,6 +1602,7 @@ class ZoniWakeWordEngine(
         wakeMicrophoneStatus = "PAUSED"
         acousticDetectionStatus = "PAUSED"
         wakeWordMatchStatus = "MATCHED"
+        stopAcousticRecorderOnly()
         destroyVerifierOnMain()
         notifyTelemetryChanged()
 

@@ -122,6 +122,8 @@ export type WakeDiagnosticStage =
   | 'GEMINI_CONNECTED'
   | 'COMMAND_MICROPHONE_READY'
   | 'COMMAND_RECEIVED'
+  | 'EXECUTING_ACTION'
+  | 'ACTION_COMPLETED'
   | 'COMMAND_PROCESSED'
   | 'RETURN_TO_WAKE_LISTENING'
   | 'RECONNECTING'
@@ -186,6 +188,7 @@ export interface WakeWordStatusSnapshot {
 }
 
 export const WAKE_RESPONSE_PHRASE_BN = 'হ্যাঁ, বলো।';
+export const STOP_ACK_PHRASE_BN = 'ঠিক আছে।';
 
 export type AppLaunchWakeAction =
   | 'START_WAKE_WORD'
@@ -254,6 +257,12 @@ const EXACT_STOP_COMMAND_PHRASES = new Set([
   'স্টপ লিসেনিং জনি',
   'বাই জোনি',
   'বাই জনি',
+  'ঘুমাও জনি',
+  'ঘুমাও জোনি',
+  'ঘুমাও জনী',
+  'ঘুমাও জোনী',
+  'জনি ঘুমাও',
+  'জোনি ঘুমাও',
   // English stop phrases (Johnny + Zoni)
   'stop listening',
   'stop listening johnny',
@@ -273,6 +282,9 @@ const EXACT_STOP_COMMAND_PHRASES = new Set([
   'johnny thank you',
   'bye johnny',
   'goodbye johnny',
+  'sleep johnny',
+  'johnny sleep',
+  'go to sleep johnny',
   'thank you zoni',
   'thank you zoni ai',
   'thanks zoni',
@@ -294,7 +306,7 @@ const EXACT_STOP_COMMAND_PHRASES = new Set([
 ]);
 
 const STOP_COMMAND_REGEX =
-  /^(?:(?:ok|okay|alright|please|ঠিক\s*আছে|আচ্ছা|ওকে)\s+)?(?:(?:অনেক\s+)?(?:ধন্যবাদ|থ্যাংক\s*ইউ|থ্যাঙ্ক\s*ইউ|থ্যাংকস)\s+(?:জোনি|জনি|জোনী|জনী|জুনি|johnny|johny|zoni|joni)(?:\s*(?:এআই|ai))?|(?:জোনি|জনি|johnny|zoni)\s+(?:অনেক\s+)?(?:ধন্যবাদ|শোনা\s*বন্ধ\s*করো?|কমান্ড\s*মোড\s*(?:বন্ধ|অফ)\s*করো?|stop\s+listening)|(?:শোনা\s*বন্ধ\s*করো?|কমান্ড\s*মোড\s*(?:বন্ধ|অফ)\s*করো?|স্টপ\s*লিসেনিং(?:\s+(?:জোনি|জনি|johnny|zoni))?)|(?:stop\s+listening|stop\s+command\s+mode|exit\s+command\s+mode|close\s+command\s+mode|end\s+command\s+mode)(?:\s+(?:johnny|johny|zoni|joni|zoni\s+ai|please))?|(?:thank\s+you|thanks|bye|goodbye)\s+(?:johnny|johny|jonny|zoni|joni|zonie|zony)(?:\s+ai)?|(?:धन्यवाद|शुक्रिया)\s+(?:ज़ोनी|जोनी|जॉनी)|(?:सुनना\s*बंद\s*करो|कमांड\s*मोड\s*बंद\s*करो))$/i;
+  /^(?:(?:ok|okay|alright|please|ঠিক\s*আছে|আচ্ছা|ওকে)\s+)?(?:(?:অনেক\s+)?(?:ধন্যবাদ|থ্যাংক\s*ইউ|থ্যাঙ্ক\s*ইউ|থ্যাংকস|ঘুমাও)\s+(?:জোনি|জনি|জোনী|জনী|জুনি|johnny|johny|zoni|joni)(?:\s*(?:এআই|ai))?|(?:জোনি|জনি|johnny|zoni)\s+(?:অনেক\s+)?(?:ধন্যবাদ|ঘুমাও|শোনা\s*বন্ধ\s*করো?|কমান্ড\s*মোড\s*(?:বন্ধ|অফ)\s*করো?|stop\s+listening|sleep)|(?:শোনা\s*বন্ধ\s*করো?|কমান্ড\s*মোড\s*(?:বন্ধ|অফ)\s*করো?|স্টপ\s*লিসেনিং(?:\s+(?:জোনি|জনি|johnny|zoni))?)|(?:stop\s+listening|stop\s+command\s+mode|exit\s+command\s+mode|close\s+command\s+mode|end\s+command\s+mode)(?:\s+(?:johnny|johny|zoni|joni|zoni\s+ai|please))?|(?:thank\s+you|thanks|bye|goodbye|sleep|go\s+to\s+sleep)\s+(?:johnny|johny|jonny|zoni|joni|zonie|zony)(?:\s+ai)?|(?:धन्यवाद|शुक्रिया)\s+(?:ज़ोनी|जोनी|जॉनी)|(?:सुनना\s*बंद\s*करो|कमांड\s*मोड\s*बंद\s*करो))$/i;
 
 /**
  * Strictly detects explicit Continuous Command Mode exit phrases
@@ -1163,64 +1175,83 @@ export function deriveCoreReactorStatus(params: {
       wakeWordStatus.commandMicrophoneReady !== undefined
         ? Boolean(wakeWordStatus.commandMicrophoneReady)
         : Boolean(wakeWordStatus.backgroundCommandMode);
-    const phraseLabel = (
-      wakeWordStatus.activeDetectorPhrase ||
-      wakeWordStatus.wakePhrase ||
-      'Johnny'
-    )
-      .trim()
-      .toUpperCase();
+    const micPermGranted = wakeWordStatus.micPermissionGranted !== false;
+    const stage = (wakeWordStatus.diagnosticStage || '').trim().toUpperCase();
 
-    if (commandMicReady) {
+    // 8. Returning to Wake Listening ("ধন্যবাদ জনি" / "ঘুমাও জনি" / "Stop Listening")
+    if (wakeWordStatus.backgroundServiceRunning && stage === 'RETURN_TO_WAKE_LISTENING') {
+      return { text: 'Returning to Wake Listening', tone: 'reconnecting' };
+    }
+
+    // 6. Executing Action
+    if (wakeWordStatus.backgroundServiceRunning && stage === 'EXECUTING_ACTION') {
+      return { text: 'Executing Action', tone: 'thinking' };
+    }
+
+    // 7. Action Completed (only when genuinely succeeded)
+    if (
+      wakeWordStatus.backgroundServiceRunning &&
+      stage === 'ACTION_COMPLETED' &&
+      wakeWordStatus.commandExecutionStatus !== 'FAILED'
+    ) {
+      return { text: 'Action Completed', tone: 'wake_listening' };
+    }
+
+    // 3 / 4 / 5. Active Command Mode states (ONLY claim Command Listening when mic is truly ready!)
+    if (commandMicReady && micPermGranted) {
       if (wakeWordStatus.voiceState === 'SPEAKING') {
-        return { text: 'BACKGROUND COMMAND: SPEAKING', tone: 'speaking' };
+        return { text: 'Assistant Responding', tone: 'speaking' };
       }
-      if (wakeWordStatus.voiceState === 'PROCESSING') {
-        return { text: 'BACKGROUND COMMAND: PROCESSING...', tone: 'thinking' };
+      if (wakeWordStatus.voiceState === 'PROCESSING' || stage === 'COMMAND_RECEIVED') {
+        return { text: 'Processing Command', tone: 'thinking' };
       }
       if (wakeWordStatus.voiceState === 'RECONNECTING') {
-        return { text: 'BACKGROUND COMMAND: RECONNECTING...', tone: 'reconnecting' };
+        return { text: 'Command Mode Reconnecting...', tone: 'reconnecting' };
       }
-      return { text: 'BACKGROUND COMMAND: LISTENING', tone: 'listening' };
+      return { text: 'Command Listening', tone: 'listening' };
     }
 
+    // 3. Greeting / Assistant Responding ("হ্যাঁ, বলো।")
     if (
-      wakeWordStatus.diagnosticStage === 'GREETING_STARTED' ||
+      stage === 'GREETING_STARTED' ||
       (wakeWordStatus.backgroundServiceRunning && wakeWordStatus.voiceState === 'SPEAKING')
     ) {
-      return { text: 'WAKE GREETING: "হ্যাঁ, বলো।"', tone: 'speaking' };
+      return { text: 'Assistant Responding ("হ্যাঁ, বলো।")', tone: 'speaking' };
     }
 
+    // 2. Johnny Detected
     if (
       wakeWordStatus.backgroundServiceRunning &&
       (wakeWordStatus.voiceState === 'WAKE_WORD_DETECTED' ||
-        wakeWordStatus.voiceState === 'ACTIVATING')
+        wakeWordStatus.voiceState === 'ACTIVATING' ||
+        stage === 'WAKE_WORD_MATCHED')
     ) {
-      return { text: `WAKE DETECTED ("${phraseLabel}") — ACTIVATING...`, tone: 'connecting' };
+      return { text: 'Johnny Detected', tone: 'connecting' };
     }
 
     if (
       wakeWordStatus.backgroundServiceRunning &&
       (wakeWordStatus.voiceState === 'CONNECTING' ||
         wakeWordStatus.voiceState === 'CONNECTED' ||
-        wakeWordStatus.diagnosticStage === 'GEMINI_CONNECTING')
+        stage === 'GEMINI_CONNECTING')
     ) {
-      return { text: 'CONNECTING GEMINI LIVE (BACKGROUND)...', tone: 'connecting' };
+      return { text: 'Connecting Gemini Live...', tone: 'connecting' };
     }
 
-    if (wakeWordStatus.backgroundServiceRunning && wakeWordStatus.listening) {
-      return { text: `WAKE LISTENING ("${phraseLabel}") • TAP TO TALK`, tone: 'wake_listening' };
+    // 1. Wake Word Listening (NEVER shown unless service is running, listening=true, AND mic permission granted)
+    if (wakeWordStatus.backgroundServiceRunning && wakeWordStatus.listening && micPermGranted) {
+      return { text: 'Wake Word Listening', tone: 'wake_listening' };
     }
 
     if (
       wakeWordStatus.backgroundServiceRunning &&
       wakeWordStatus.voiceState === 'RECONNECTING'
     ) {
-      return { text: 'WAKE MICROPHONE RECOVERING...', tone: 'reconnecting' };
+      return { text: 'Wake Microphone Recovering...', tone: 'reconnecting' };
     }
 
     if (wakeWordStatus.voiceState === 'ERROR' || Boolean(wakeWordStatus.lastError?.trim())) {
-      return { text: 'WAKE SERVICE ERROR — CHECK SETTINGS', tone: 'error' };
+      return { text: 'Wake Service Error — Check Settings', tone: 'error' };
     }
   }
 
