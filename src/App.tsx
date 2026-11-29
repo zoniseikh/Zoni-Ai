@@ -4854,14 +4854,16 @@ export default function App() {
 
   useEffect(() => {
     if (
-      wakeWordStatus?.backgroundCommandMode &&
+      (wakeWordStatus?.backgroundCommandMode || wakeWordStatus?.listening) &&
       !isLiveActive &&
-      (voiceLifecycleState === 'IDLE' || voiceLifecycleState === 'DISABLED')
+      (voiceLifecycleState === 'IDLE' ||
+        voiceLifecycleState === 'DISABLED' ||
+        voiceLifecycleState === 'WAKE_WORD_LISTENING')
     ) {
       return;
     }
     notifyNativeVoiceSessionState(voiceLifecycleState);
-  }, [voiceLifecycleState, wakeWordStatus?.backgroundCommandMode, isLiveActive]);
+  }, [voiceLifecycleState, wakeWordStatus?.backgroundCommandMode, wakeWordStatus?.listening, isLiveActive]);
 
   useEffect(() => {
     const syncNativeStatuses = () => {
@@ -4926,7 +4928,7 @@ export default function App() {
       lastHandledWakeEventRef.current = { detectedAtMs: eventTs, handledAtMs: nowMs };
 
       // Background Voice Assistant mode: ZoniForegroundService handles voice-only greeting
-      // ("হ্যাঁ, বলো শুনছি।") and Continuous Command Mode natively without opening UI or mic here.
+      // ("হ্যাঁ বলো") and Continuous Command Mode natively without opening UI or mic here.
       if (detail.handledInBackgroundService) {
         const fresh = getNativeWakeWordStatus();
         if (fresh) setWakeWordStatus(fresh);

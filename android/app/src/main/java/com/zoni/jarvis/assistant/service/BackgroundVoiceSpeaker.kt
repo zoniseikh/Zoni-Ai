@@ -20,7 +20,7 @@ import java.util.concurrent.atomic.AtomicBoolean
  * Lightweight, loudspeaker-safe native Android TextToSpeech speaker for ZoniForegroundService.
  *
  * Used strictly for voice-only background responses (such as the exact Bengali wake response
- * "হ্যাঁ, বলো শুনছি।" and verified offline/local action confirmations) with ZERO notifications,
+ * "হ্যাঁ বলো" and verified offline/local action confirmations) with ZERO notifications,
  * ZERO popups, and guaranteed completion callbacks even when the screen is OFF or LOCKED.
  */
 class BackgroundVoiceSpeaker(private val context: Context) {

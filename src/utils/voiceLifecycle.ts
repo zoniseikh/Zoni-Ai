@@ -73,7 +73,44 @@ export interface WakeWordStatusSnapshot {
   lastError: string;
 }
 
-export const WAKE_RESPONSE_PHRASE_BN = 'হ্যাঁ, বলো শুনছি।';
+export const WAKE_RESPONSE_PHRASE_BN = 'হ্যাঁ বলো';
+
+export type AppLaunchWakeAction =
+  | 'START_WAKE_WORD'
+  | 'REQUEST_MIC_PERMISSION'
+  | 'KEEP_CURRENT_SESSION'
+  | 'RESPECT_USER_STOP';
+
+export interface AppLaunchWakePolicyInput {
+  hasMicPermission: boolean;
+  isServiceRunning: boolean;
+  isWakeWordListening: boolean;
+  isBackgroundCommandActive: boolean;
+  isForegroundLiveVoiceActive: boolean;
+  isFreshAppLaunch: boolean;
+  userExplicitlyStoppedInSession: boolean;
+}
+
+/**
+ * Pure mirror of `BackgroundCommandPolicy.decideAppLaunchWakeAction` in Android Kotlin.
+ * Ensures opening ZONI automatically activates background wake-word listening without
+ * interrupting active sessions or fighting an explicit in-session Stop click.
+ */
+export function decideAppLaunchWakeAction(input: AppLaunchWakePolicyInput): AppLaunchWakeAction {
+  if (input.isForegroundLiveVoiceActive || input.isBackgroundCommandActive) {
+    return 'KEEP_CURRENT_SESSION';
+  }
+  if (input.isServiceRunning && input.isWakeWordListening) {
+    return 'KEEP_CURRENT_SESSION';
+  }
+  if (!input.isFreshAppLaunch && input.userExplicitlyStoppedInSession) {
+    return 'RESPECT_USER_STOP';
+  }
+  if (!input.hasMicPermission) {
+    return 'REQUEST_MIC_PERMISSION';
+  }
+  return 'START_WAKE_WORD';
+}
 
 const EXACT_STOP_COMMAND_PHRASES = new Set([
   // Bengali stop phrases

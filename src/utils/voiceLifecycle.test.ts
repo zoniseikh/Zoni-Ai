@@ -4,6 +4,7 @@ import {
   ALL_VOICE_LIFECYCLE_STATES,
   DEFAULT_WAKE_WORD_CONFIG,
   WAKE_RESPONSE_PHRASE_BN,
+  decideAppLaunchWakeAction,
   deriveVoiceLifecycleState,
   evaluateWakeWordCandidate,
   isStopCommandModePhrase,
@@ -95,7 +96,7 @@ test('WakeWordMatcher supports future custom configurable wake phrase', () => {
 });
 
 test('Background Command Mode wake response constant and stop-phrase detection', () => {
-  assert.equal(WAKE_RESPONSE_PHRASE_BN, 'হ্যাঁ, বলো শুনছি।');
+  assert.equal(WAKE_RESPONSE_PHRASE_BN, 'হ্যাঁ বলো');
 
   const validStopPhrases = [
     'ধন্যবাদ জোনি',
@@ -208,3 +209,87 @@ test('VoiceLifecycleState contains all 13 required states and never fakes CONNEC
   });
   assert.equal(bgCommandSpeaking, 'SPEAKING');
 });
+
+test('App-launch auto-start policy arms background wake word on open without breaking active sessions or explicit stop', () => {
+  assert.equal(
+    decideAppLaunchWakeAction({
+      hasMicPermission: true,
+      isServiceRunning: false,
+      isWakeWordListening: false,
+      isBackgroundCommandActive: false,
+      isForegroundLiveVoiceActive: false,
+      isFreshAppLaunch: true,
+      userExplicitlyStoppedInSession: false,
+    }),
+    'START_WAKE_WORD'
+  );
+
+  // Re-opening the app fresh automatically turns the background system back ON even if previously stopped
+  assert.equal(
+    decideAppLaunchWakeAction({
+      hasMicPermission: true,
+      isServiceRunning: false,
+      isWakeWordListening: false,
+      isBackgroundCommandActive: false,
+      isForegroundLiveVoiceActive: false,
+      isFreshAppLaunch: true,
+      userExplicitlyStoppedInSession: true,
+    }),
+    'START_WAKE_WORD'
+  );
+
+  // Passive resume in the same session respects explicit user Stop
+  assert.equal(
+    decideAppLaunchWakeAction({
+      hasMicPermission: true,
+      isServiceRunning: false,
+      isWakeWordListening: false,
+      isBackgroundCommandActive: false,
+      isForegroundLiveVoiceActive: false,
+      isFreshAppLaunch: false,
+      userExplicitlyStoppedInSession: true,
+    }),
+    'RESPECT_USER_STOP'
+  );
+
+  // Missing mic permission requests permission cleanly on open
+  assert.equal(
+    decideAppLaunchWakeAction({
+      hasMicPermission: false,
+      isServiceRunning: false,
+      isWakeWordListening: false,
+      isBackgroundCommandActive: false,
+      isForegroundLiveVoiceActive: false,
+      isFreshAppLaunch: true,
+      userExplicitlyStoppedInSession: false,
+    }),
+    'REQUEST_MIC_PERMISSION'
+  );
+
+  // Never restarts an already-running wake detector or active command/voice session
+  assert.equal(
+    decideAppLaunchWakeAction({
+      hasMicPermission: true,
+      isServiceRunning: true,
+      isWakeWordListening: true,
+      isBackgroundCommandActive: false,
+      isForegroundLiveVoiceActive: false,
+      isFreshAppLaunch: true,
+      userExplicitlyStoppedInSession: false,
+    }),
+    'KEEP_CURRENT_SESSION'
+  );
+  assert.equal(
+    decideAppLaunchWakeAction({
+      hasMicPermission: true,
+      isServiceRunning: true,
+      isWakeWordListening: false,
+      isBackgroundCommandActive: true,
+      isForegroundLiveVoiceActive: false,
+      isFreshAppLaunch: true,
+      userExplicitlyStoppedInSession: false,
+    }),
+    'KEEP_CURRENT_SESSION'
+  );
+});
+

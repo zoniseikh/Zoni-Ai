@@ -3,6 +3,7 @@ package com.zoni.jarvis.assistant
 import com.zoni.jarvis.assistant.action.AllowedActionType
 import com.zoni.jarvis.assistant.domain.CommandDispatcher
 import com.zoni.jarvis.assistant.domain.VoiceCommand
+import com.zoni.jarvis.assistant.service.AppLaunchWakeAction
 import com.zoni.jarvis.assistant.service.BackgroundAssistantEvent
 import com.zoni.jarvis.assistant.service.BackgroundAssistantMode
 import com.zoni.jarvis.assistant.service.BackgroundCommandPolicy
@@ -25,7 +26,7 @@ class BackgroundVoiceAssistantTest {
 
     @Test
     fun wakeResponsePhraseMatchesExactBengaliRequirement() {
-        assertEquals("হ্যাঁ, বলো শুনছি।", BackgroundCommandPolicy.WAKE_RESPONSE_PHRASE)
+        assertEquals("হ্যাঁ বলো", BackgroundCommandPolicy.WAKE_RESPONSE_PHRASE)
     }
 
     @Test
@@ -35,7 +36,7 @@ class BackgroundVoiceAssistantTest {
             BackgroundAssistantEvent.WakeWordDetected()
         )
         assertEquals(BackgroundAssistantMode.WAKE_GREETING, t1.nextMode)
-        assertEquals("হ্যাঁ, বলো শুনছি।", t1.spokenGreeting)
+        assertEquals("হ্যাঁ বলো", t1.spokenGreeting)
         assertFalse("MainActivity must NEVER auto-open on wake word", t1.shouldOpenActivity)
         assertFalse("Wake response notification must NEVER be posted", t1.shouldPostWakeNotification)
         assertFalse(t1.shouldStartContinuousMic)
@@ -157,5 +158,69 @@ class BackgroundVoiceAssistantTest {
 
         val stopReq = VoiceCommandActionMapper.toTypedActionRequest(VoiceCommand.StopCommandMode("ধন্যবাদ জোনি"))
         assertNull("StopCommandMode is handled by lifecycle state machine, not DeviceActionExecutor", stopReq)
+    }
+
+    @Test
+    fun openingAppAutomaticallyArmsBackgroundWakeWordWithoutDisruptingSessions() {
+        assertEquals(
+            AppLaunchWakeAction.START_WAKE_WORD,
+            BackgroundCommandPolicy.decideAppLaunchWakeAction(
+                hasMicPermission = true,
+                isServiceRunning = false,
+                isWakeWordListening = false,
+                isBackgroundCommandActive = false,
+                isForegroundLiveVoiceActive = false,
+                isFreshAppLaunch = true,
+                userExplicitlyStoppedInSession = false
+            )
+        )
+        assertEquals(
+            AppLaunchWakeAction.START_WAKE_WORD,
+            BackgroundCommandPolicy.decideAppLaunchWakeAction(
+                hasMicPermission = true,
+                isServiceRunning = false,
+                isWakeWordListening = false,
+                isBackgroundCommandActive = false,
+                isForegroundLiveVoiceActive = false,
+                isFreshAppLaunch = true,
+                userExplicitlyStoppedInSession = true
+            )
+        )
+        assertEquals(
+            AppLaunchWakeAction.RESPECT_USER_STOP,
+            BackgroundCommandPolicy.decideAppLaunchWakeAction(
+                hasMicPermission = true,
+                isServiceRunning = false,
+                isWakeWordListening = false,
+                isBackgroundCommandActive = false,
+                isForegroundLiveVoiceActive = false,
+                isFreshAppLaunch = false,
+                userExplicitlyStoppedInSession = true
+            )
+        )
+        assertEquals(
+            AppLaunchWakeAction.REQUEST_MIC_PERMISSION,
+            BackgroundCommandPolicy.decideAppLaunchWakeAction(
+                hasMicPermission = false,
+                isServiceRunning = false,
+                isWakeWordListening = false,
+                isBackgroundCommandActive = false,
+                isForegroundLiveVoiceActive = false,
+                isFreshAppLaunch = true,
+                userExplicitlyStoppedInSession = false
+            )
+        )
+        assertEquals(
+            AppLaunchWakeAction.KEEP_CURRENT_SESSION,
+            BackgroundCommandPolicy.decideAppLaunchWakeAction(
+                hasMicPermission = true,
+                isServiceRunning = true,
+                isWakeWordListening = true,
+                isBackgroundCommandActive = false,
+                isForegroundLiveVoiceActive = false,
+                isFreshAppLaunch = true,
+                userExplicitlyStoppedInSession = false
+            )
+        )
     }
 }

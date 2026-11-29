@@ -48,11 +48,15 @@ import androidx.core.splashscreen.SplashScreen.Companion.installSplashScreen
 import androidx.lifecycle.lifecycleScope
 import androidx.webkit.WebViewAssetLoader
 import com.zoni.jarvis.assistant.BuildConfig
+import com.zoni.jarvis.assistant.ZoniApplication
 import com.zoni.jarvis.assistant.bridge.ZoniWebAppInterface
 import com.zoni.jarvis.assistant.calling.SimCallManager
 import com.zoni.jarvis.assistant.calling.ZoniInCallService
 import com.zoni.jarvis.assistant.data.SecureKeyManager
+import com.zoni.jarvis.assistant.data.ZoniPreferences
 import com.zoni.jarvis.assistant.hardware.AndroidHardwareController
+import com.zoni.jarvis.assistant.service.AppLaunchWakeAction
+import com.zoni.jarvis.assistant.service.BackgroundCommandPolicy
 import com.zoni.jarvis.assistant.service.ScreenCaptureService
 import com.zoni.jarvis.assistant.service.ZoniForegroundService
 import com.zoni.jarvis.assistant.ui.components.AndroidHardwareHubDialog
@@ -88,11 +92,13 @@ class MainActivity : ComponentActivity() {
     private lateinit var hardwareController: AndroidHardwareController
     private lateinit var simCallManager: SimCallManager
     private lateinit var keyManager: SecureKeyManager
+    private lateinit var preferences: ZoniPreferences
     private var dashboardWebView: WebView? = null
     private var pendingWebPermissionRequest: PermissionRequest? = null
     private var pendingWakePayloadJson: String? = null
     private var lastDispatchedWakeEventAtMs: Long = 0L
     private var webViewReloadEpoch = mutableIntStateOf(0)
+    private var startupMicPermissionRequested: Boolean = false
 
     private val micPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
@@ -101,18 +107,27 @@ class MainActivity : ComponentActivity() {
         if (!hasWebDashboard) {
             viewModel.refreshSystemStatus()
         }
+        val wasWebMicRequest = pendingWebPermissionRequest != null
         pendingWebPermissionRequest?.let { req ->
             if (granted) req.grant(req.resources) else req.deny()
             pendingWebPermissionRequest = null
+        }
+        if (granted) {
+            if (wasWebMicRequest) {
+                // Keep background wake-word enabled so it resumes automatically once foreground voice ends
+                preferences.setWakeWordEnabledSync(true)
+                preferences.setBackgroundListeningEnabledSync(true)
+            } else if (!hasWebDashboard) {
+                viewModel.startLiveVoice()
+            } else if (!ZoniForegroundService.isServiceRunning) {
+                ZoniForegroundService.startWakeWordListening(applicationContext)
+            }
         }
         dispatchNativeEvent("zoni:native-permissions-updated", "{}")
         dispatchNativeEvent(
             "zoni:wake-word-status",
             ZoniForegroundService.getCurrentStatusSnapshot(applicationContext).toJson()
         )
-        if (granted && !hasWebDashboard) {
-            viewModel.startLiveVoice()
-        }
     }
 
     private val multiPermissionLauncher = registerForActivityResult(
@@ -120,6 +135,12 @@ class MainActivity : ComponentActivity() {
     ) {
         if (!hasBundledReactDashboard()) {
             viewModel.refreshSystemStatus()
+        }
+        if (ZoniForegroundService.hasMicPermission(applicationContext) &&
+            !ZoniForegroundService.isServiceRunning &&
+            pendingWebPermissionRequest == null
+        ) {
+            ZoniForegroundService.startWakeWordListening(applicationContext)
         }
         simCallManager.startCallStateMonitoring { callJson ->
             dispatchNativeEvent("zoni:call-state-changed", callJson)
@@ -176,6 +197,7 @@ class MainActivity : ComponentActivity() {
         hardwareController = AndroidHardwareController(applicationContext)
         simCallManager = SimCallManager(applicationContext)
         keyManager = SecureKeyManager(applicationContext)
+        preferences = (application as? ZoniApplication)?.preferences ?: ZoniPreferences(applicationContext)
 
         simCallManager.startCallStateMonitoring { callJson ->
             dispatchNativeEvent("zoni:call-state-changed", callJson)
@@ -196,6 +218,9 @@ class MainActivity : ComponentActivity() {
         })
 
         handleLaunchIntent(intent)
+        if (!isManualAssistIntent(intent)) {
+            autoArmBackgroundWakeWord(isFreshAppLaunch = true)
+        }
 
         val useBundledOriginalDashboard = hasBundledReactDashboard()
 
@@ -611,6 +636,9 @@ class MainActivity : ComponentActivity() {
         super.onNewIntent(intent)
         setIntent(intent)
         handleLaunchIntent(intent)
+        if (intent.action == Intent.ACTION_MAIN && !isManualAssistIntent(intent)) {
+            autoArmBackgroundWakeWord(isFreshAppLaunch = true)
+        }
     }
 
     override fun onResume() {
@@ -620,6 +648,7 @@ class MainActivity : ComponentActivity() {
         if (!hasBundledReactDashboard()) {
             viewModel.refreshSystemStatus()
         }
+        autoArmBackgroundWakeWord(isFreshAppLaunch = false)
         simCallManager.startCallStateMonitoring { callJson ->
             dispatchNativeEvent("zoni:call-state-changed", callJson)
         }
@@ -645,6 +674,60 @@ class MainActivity : ComponentActivity() {
         super.onDestroy()
     }
 
+    private fun isManualAssistIntent(intent: Intent?): Boolean {
+        intent ?: return false
+        return intent.action == Intent.ACTION_ASSIST ||
+            intent.action == Intent.ACTION_VOICE_COMMAND ||
+            intent.getBooleanExtra(EXTRA_AUTO_VOICE, false)
+    }
+
+    /**
+     * Automatically activates the background wake-word system whenever ZONI is opened,
+     * without launching OnboardingActivity or interrupting active voice/command sessions.
+     */
+    private fun autoArmBackgroundWakeWord(isFreshAppLaunch: Boolean) {
+        val hasMic = ZoniForegroundService.hasMicPermission(applicationContext)
+        val snap = ZoniForegroundService.getCurrentStatusSnapshot(applicationContext)
+        val isForegroundVoice = !hasBundledReactDashboard() && viewModel.uiState.value.isLiveActive
+        val userStopped = !preferences.isWakeWordEnabledSync() && !preferences.isBackgroundListeningEnabledSync()
+
+        val action = BackgroundCommandPolicy.decideAppLaunchWakeAction(
+            hasMicPermission = hasMic,
+            isServiceRunning = ZoniForegroundService.isServiceRunning,
+            isWakeWordListening = snap.listening,
+            isBackgroundCommandActive = ZoniForegroundService.isBackgroundCommandModeActive(),
+            isForegroundLiveVoiceActive = isForegroundVoice,
+            isFreshAppLaunch = isFreshAppLaunch,
+            userExplicitlyStoppedInSession = userStopped
+        )
+
+        when (action) {
+            AppLaunchWakeAction.START_WAKE_WORD -> {
+                ZoniForegroundService.startWakeWordListening(applicationContext)
+                dispatchNativeEvent(
+                    "zoni:wake-word-status",
+                    ZoniForegroundService.getCurrentStatusSnapshot(applicationContext).toJson()
+                )
+            }
+            AppLaunchWakeAction.REQUEST_MIC_PERMISSION -> {
+                if (!startupMicPermissionRequested) {
+                    startupMicPermissionRequested = true
+                    val perms = buildList {
+                        add(Manifest.permission.RECORD_AUDIO)
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                            !ZoniForegroundService.hasNotificationPermission(applicationContext)
+                        ) {
+                            add(Manifest.permission.POST_NOTIFICATIONS)
+                        }
+                    }.toTypedArray()
+                    multiPermissionLauncher.launch(perms)
+                }
+            }
+            AppLaunchWakeAction.KEEP_CURRENT_SESSION,
+            AppLaunchWakeAction.RESPECT_USER_STOP -> Unit
+        }
+    }
+
     private fun handleLaunchIntent(intent: Intent?) {
         intent ?: return
 
@@ -655,9 +738,7 @@ class MainActivity : ComponentActivity() {
         // Only explicit manual system assistant shortcuts (Power/Home assist or VOICE_COMMAND)
         // trigger foreground voice capture; wake-word detection runs silently in ZoniForegroundService
         // without ever auto-opening MainActivity, Dashboard, or WebView.
-        val isManualAssistLaunch = intent.action == Intent.ACTION_ASSIST ||
-            intent.action == Intent.ACTION_VOICE_COMMAND ||
-            intent.getBooleanExtra(EXTRA_AUTO_VOICE, false)
+        val isManualAssistLaunch = isManualAssistIntent(intent)
 
         if (isManualAssistLaunch) {
             val remainingCmd = intent.getStringExtra(EXTRA_WAKE_REMAINING_COMMAND).orEmpty()

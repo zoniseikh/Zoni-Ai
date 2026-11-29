@@ -135,6 +135,7 @@ class ZoniWebAppInterface(
     fun notifyVoiceSessionState(state: String): Boolean {
         val parsed = com.zoni.jarvis.assistant.wakeword.VoiceLifecycleState.fromString(state)
         val bgCommandActive = com.zoni.jarvis.assistant.service.ZoniForegroundService.isBackgroundCommandModeActive()
+        val wakeListeningActive = com.zoni.jarvis.assistant.service.ZoniForegroundService.isWakeWordListeningActive()
         when (parsed) {
             com.zoni.jarvis.assistant.wakeword.VoiceLifecycleState.CONNECTING,
             com.zoni.jarvis.assistant.wakeword.VoiceLifecycleState.LISTENING,
@@ -145,7 +146,7 @@ class ZoniWebAppInterface(
                 }
             }
             com.zoni.jarvis.assistant.wakeword.VoiceLifecycleState.IDLE -> {
-                if (!bgCommandActive) {
+                if (!bgCommandActive && !wakeListeningActive) {
                     com.zoni.jarvis.assistant.service.ZoniForegroundService.updateVoiceState(context, parsed)
                     if (preferences.isWakeWordEnabledSync() && preferences.isBackgroundListeningEnabledSync()) {
                         com.zoni.jarvis.assistant.service.ZoniForegroundService.resumeWakeWordAfterConversation(context)
@@ -153,7 +154,7 @@ class ZoniWebAppInterface(
                 }
             }
             else -> {
-                if (!bgCommandActive) {
+                if (!bgCommandActive && !(wakeListeningActive && parsed == com.zoni.jarvis.assistant.wakeword.VoiceLifecycleState.DISABLED)) {
                     com.zoni.jarvis.assistant.service.ZoniForegroundService.updateVoiceState(context, parsed)
                 }
             }

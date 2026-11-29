@@ -26,8 +26,8 @@ data class ZoniUserSettings(
     val soundFxEnabled: Boolean = true,
     val onboardingCompleted: Boolean = false,
     val floatingOrbEnabled: Boolean = false,
-    val wakeWordEnabled: Boolean = false,
-    val backgroundListeningEnabled: Boolean = false,
+    val wakeWordEnabled: Boolean = true,
+    val backgroundListeningEnabled: Boolean = true,
     val wakePhrase: String = "Zoni"
 )
 
@@ -131,13 +131,13 @@ class ZoniPreferences(private val context: Context) {
         context.zoniDataStore.edit { it[Keys.WAKE_PHRASE] = clean }
     }
 
-    fun isWakeWordEnabledSync(): Boolean = syncPrefs.getBoolean(SYNC_WAKE_WORD_ENABLED, false)
+    fun isWakeWordEnabledSync(): Boolean = syncPrefs.getBoolean(SYNC_WAKE_WORD_ENABLED, true)
 
     fun setWakeWordEnabledSync(enabled: Boolean) {
         syncPrefs.edit().putBoolean(SYNC_WAKE_WORD_ENABLED, enabled).apply()
     }
 
-    fun isBackgroundListeningEnabledSync(): Boolean = syncPrefs.getBoolean(SYNC_BG_LISTENING_ENABLED, false)
+    fun isBackgroundListeningEnabledSync(): Boolean = syncPrefs.getBoolean(SYNC_BG_LISTENING_ENABLED, true)
 
     fun setBackgroundListeningEnabledSync(enabled: Boolean) {
         syncPrefs.edit().putBoolean(SYNC_BG_LISTENING_ENABLED, enabled).apply()

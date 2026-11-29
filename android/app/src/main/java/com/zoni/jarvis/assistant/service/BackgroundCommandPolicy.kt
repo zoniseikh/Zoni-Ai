@@ -11,10 +11,12 @@ import java.util.UUID
  * continuous command mode state reducer, and shared VoiceCommand -> TypedActionRequest mapper.
  *
  * Enforces all background assistant guarantees:
- * 1. Exact voice-only Bengali wake response: "হ্যাঁ, বলো শুনছি।"
+ * 1. Exact voice-only Bengali wake response: "হ্যাঁ বলো"
  * 2. Zero wake response notifications, zero screen popups, zero auto-opening MainActivity/WebView.
  * 3. Continuous command mode stays active across consecutive commands until user says
  *    "ধন্যবাদ জোনি" / "Stop Listening" (or stops the foreground service explicitly).
+ * 4. Auto-arms background wake-word listening when the app opens while respecting active sessions
+ *    and explicit in-session user Stop actions.
  */
 enum class BackgroundAssistantMode {
     STOPPED,
@@ -47,9 +49,53 @@ sealed class BackgroundAssistantEvent {
     data object UserStoppedService : BackgroundAssistantEvent()
 }
 
+enum class AppLaunchWakeAction {
+    START_WAKE_WORD,
+    REQUEST_MIC_PERMISSION,
+    KEEP_CURRENT_SESSION,
+    RESPECT_USER_STOP
+}
+
 object BackgroundCommandPolicy {
 
-    const val WAKE_RESPONSE_PHRASE: String = "হ্যাঁ, বলো শুনছি।"
+    const val WAKE_RESPONSE_PHRASE: String = "হ্যাঁ বলো"
+
+    /**
+     * Pure deterministic policy deciding whether opening or resuming MainActivity should
+     * automatically start the background wake-word listening service.
+     *
+     * Guarantees:
+     * - Opening the app ("অ্যাপ খুললেই সিস্টেম অন হয়ে যাবে") automatically arms wake-word listening
+     *   when microphone permission is available (or requests mic permission once so it starts
+     *   immediately upon grant).
+     * - Never interrupts an active foreground voice session, background command mode, or an
+     *   already-running wake-word detector.
+     * - Respects an explicit in-session Stop button press during passive onResume until the user
+     *   either enables again or launches the app fresh.
+     */
+    fun decideAppLaunchWakeAction(
+        hasMicPermission: Boolean,
+        isServiceRunning: Boolean,
+        isWakeWordListening: Boolean,
+        isBackgroundCommandActive: Boolean,
+        isForegroundLiveVoiceActive: Boolean,
+        isFreshAppLaunch: Boolean,
+        userExplicitlyStoppedInSession: Boolean
+    ): AppLaunchWakeAction {
+        if (isForegroundLiveVoiceActive || isBackgroundCommandActive) {
+            return AppLaunchWakeAction.KEEP_CURRENT_SESSION
+        }
+        if (isServiceRunning && isWakeWordListening) {
+            return AppLaunchWakeAction.KEEP_CURRENT_SESSION
+        }
+        if (!isFreshAppLaunch && userExplicitlyStoppedInSession) {
+            return AppLaunchWakeAction.RESPECT_USER_STOP
+        }
+        if (!hasMicPermission) {
+            return AppLaunchWakeAction.REQUEST_MIC_PERMISSION
+        }
+        return AppLaunchWakeAction.START_WAKE_WORD
+    }
 
     private val EXACT_STOP_PHRASES = setOf(
         // Bengali stop phrases
