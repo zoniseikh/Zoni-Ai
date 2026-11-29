@@ -755,8 +755,9 @@ class MainActivity : ComponentActivity() {
                 lastDispatchedWakeEventAtMs = eventTs
             }
             if (hasBundledReactDashboard()) {
+                val activeWakePhrase = preferences.getWakePhraseSync()
                 val payload = JSONObject()
-                    .put("wakePhrase", "Zoni")
+                    .put("wakePhrase", activeWakePhrase)
                     .put("matchedVariant", "assist_intent")
                     .put("confidence", 1.0)
                     .put("remainingCommand", remainingCmd)

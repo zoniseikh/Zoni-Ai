@@ -36,14 +36,107 @@ export const ALL_VOICE_LIFECYCLE_STATES: readonly VoiceLifecycleState[] = [
   'ERROR',
 ] as const;
 
+export type WakeWordAliasId = 'johnny_en' | 'johnny_bn' | 'hey_johnny_en' | 'hey_johnny_bn';
+
+export const WAKE_WORD_ALIAS_IDS: readonly WakeWordAliasId[] = [
+  'johnny_en',
+  'johnny_bn',
+  'hey_johnny_en',
+  'hey_johnny_bn',
+] as const;
+
+export const DEFAULT_WAKE_WORD_ALIASES: readonly WakeWordAliasId[] = [
+  'johnny_en',
+  'johnny_bn',
+  'hey_johnny_en',
+  'hey_johnny_bn',
+] as const;
+
+export interface WakeWordAliasDefinition {
+  id: WakeWordAliasId;
+  group: 'primary' | 'secondary';
+  label: string;
+  languageLabel: string;
+  examples: string;
+}
+
+export const WAKE_WORD_ALIAS_CATALOG: readonly WakeWordAliasDefinition[] = [
+  {
+    id: 'johnny_en',
+    group: 'primary',
+    label: 'Johnny',
+    languageLabel: 'EN Primary',
+    examples: 'Johnny / johnny / JOHN-NY',
+  },
+  {
+    id: 'johnny_bn',
+    group: 'primary',
+    label: 'জনি',
+    languageLabel: 'BN Primary',
+    examples: 'জনি / জনী',
+  },
+  {
+    id: 'hey_johnny_en',
+    group: 'secondary',
+    label: 'Hey Johnny',
+    languageLabel: 'EN Secondary',
+    examples: 'Hey Johnny / hey johnny',
+  },
+  {
+    id: 'hey_johnny_bn',
+    group: 'secondary',
+    label: 'হে জনি',
+    languageLabel: 'BN Secondary',
+    examples: 'হে জনি / হে জনী / হেই জনি',
+  },
+] as const;
+
+export function sanitizeWakeWordAliases(raw?: readonly string[] | null): WakeWordAliasId[] {
+  if (!raw) return [...DEFAULT_WAKE_WORD_ALIASES];
+  const valid = new Set<string>(WAKE_WORD_ALIAS_IDS);
+  const out: WakeWordAliasId[] = [];
+  for (const item of raw) {
+    const clean = String(item || '').trim().toLowerCase();
+    if (valid.has(clean) && !out.includes(clean as WakeWordAliasId)) {
+      out.push(clean as WakeWordAliasId);
+    }
+  }
+  return out;
+}
+
+export type WakeDiagnosticStage =
+  | 'IDLE'
+  | 'WAKE_SERVICE_RUNNING'
+  | 'MICROPHONE_READY'
+  | 'ACOUSTIC_LISTENING'
+  | 'ACOUSTIC_CANDIDATE'
+  | 'SPEECH_RECOGNITION'
+  | 'TRANSCRIPT_RECEIVED'
+  | 'WAKE_WORD_MATCHED'
+  | 'WAKE_WORD_REJECTED'
+  | 'WAKE_EVENT_EMITTED'
+  | 'BACKGROUND_ACTIVATION'
+  | 'GREETING_STARTED'
+  | 'GREETING_COMPLETED'
+  | 'GEMINI_CONNECTING'
+  | 'GEMINI_CONNECTED'
+  | 'COMMAND_MICROPHONE_READY'
+  | 'COMMAND_RECEIVED'
+  | 'COMMAND_PROCESSED'
+  | 'RETURN_TO_WAKE_LISTENING'
+  | 'RECONNECTING'
+  | 'ERROR';
+
 export interface WakeWordConfig {
   wakePhrase: string;
+  enabledAliases?: readonly WakeWordAliasId[];
   confidenceThreshold: number;
   cooldownMs: number;
 }
 
 export const DEFAULT_WAKE_WORD_CONFIG: WakeWordConfig = {
-  wakePhrase: 'Zoni',
+  wakePhrase: 'Johnny',
+  enabledAliases: [...DEFAULT_WAKE_WORD_ALIASES],
   confidenceThreshold: 0.72,
   cooldownMs: 2500,
 };
@@ -52,6 +145,7 @@ export interface WakeWordMatchResult {
   matched: boolean;
   confidence: number;
   matchedVariant: string;
+  matchedAliasId?: string;
   remainingCommand: string;
   rejectedReason: string;
 }
@@ -61,8 +155,14 @@ export interface WakeWordStatusSnapshot {
   backgroundServiceRunning: boolean;
   listening: boolean;
   backgroundCommandMode?: boolean;
+  commandMicrophoneReady?: boolean;
+  geminiConnected?: boolean;
   wakePhrase: string;
+  enabledAliases?: WakeWordAliasId[];
+  activeDetectorPhrase?: string;
+  activeDetectorAliases?: WakeWordAliasId[];
   voiceState: VoiceLifecycleState;
+  diagnosticStage?: WakeDiagnosticStage | string;
   micPermissionGranted: boolean;
   notificationPermissionGranted: boolean;
   detectorEngine: string;
@@ -73,7 +173,7 @@ export interface WakeWordStatusSnapshot {
   lastError: string;
 }
 
-export const WAKE_RESPONSE_PHRASE_BN = 'হ্যাঁ বলো';
+export const WAKE_RESPONSE_PHRASE_BN = 'হ্যাঁ, বলো।';
 
 export type AppLaunchWakeAction =
   | 'START_WAKE_WORD'
@@ -139,10 +239,14 @@ const EXACT_STOP_COMMAND_PHRASES = new Set([
   'কমান্ড মোড অফ করো',
   'স্টপ লিসেনিং',
   'স্টপ লিসেনিং জোনি',
+  'স্টপ লিসেনিং জনি',
   'বাই জোনি',
   'বাই জনি',
-  // English stop phrases
+  // English stop phrases (Johnny + Zoni)
   'stop listening',
+  'stop listening johnny',
+  'stop listening johnny ai',
+  'johnny stop listening',
   'stop listening zoni',
   'stop listening zoni ai',
   'zoni stop listening',
@@ -152,6 +256,11 @@ const EXACT_STOP_COMMAND_PHRASES = new Set([
   'exit command mode',
   'close command mode',
   'end command mode',
+  'thank you johnny',
+  'thanks johnny',
+  'johnny thank you',
+  'bye johnny',
+  'goodbye johnny',
   'thank you zoni',
   'thank you zoni ai',
   'thanks zoni',
@@ -164,19 +273,21 @@ const EXACT_STOP_COMMAND_PHRASES = new Set([
   // Hindi stop phrases
   'धन्यवाद ज़ोनी',
   'धन्यवाद जोनी',
+  'धन्यवाद जॉनी',
   'शुक्रिया ज़ोनी',
   'शुक्रिया जोनी',
+  'शुक्रिया जॉनी',
   'सुनना बंद करो',
   'कमांड मोड बंद करो',
 ]);
 
 const STOP_COMMAND_REGEX =
-  /^(?:(?:ok|okay|alright|please|ঠিক\s*আছে|আচ্ছা|ওকে)\s+)?(?:(?:অনেক\s+)?(?:ধন্যবাদ|থ্যাংক\s*ইউ|থ্যাঙ্ক\s*ইউ|থ্যাংকস)\s+(?:জোনি|জনি|জোনী|জনী|জুনি|zoni|joni)(?:\s*(?:এআই|ai))?|(?:জোনি|জনি|zoni)\s+(?:অনেক\s+)?(?:ধন্যবাদ|শোনা\s*বন্ধ\s*করো?|কমান্ড\s*মোড\s*(?:বন্ধ|অফ)\s*করো?|stop\s+listening)|(?:শোনা\s*বন্ধ\s*করো?|কমান্ড\s*মোড\s*(?:বন্ধ|অফ)\s*করো?|স্টপ\s*লিসেনিং(?:\s+(?:জোনি|জনি|zoni))?)|(?:stop\s+listening|stop\s+command\s+mode|exit\s+command\s+mode|close\s+command\s+mode|end\s+command\s+mode)(?:\s+(?:zoni|joni|zoni\s+ai|please))?|(?:thank\s+you|thanks|bye|goodbye)\s+(?:zoni|joni|zonie|zony)(?:\s+ai)?|(?:धन्यवाद|शुक्रिया)\s+(?:ज़ोनी|जोनी)|(?:सुनना\s*बंद\s*करो|कमांड\s*मोड\s*बंद\s*करो))$/i;
+  /^(?:(?:ok|okay|alright|please|ঠিক\s*আছে|আচ্ছা|ওকে)\s+)?(?:(?:অনেক\s+)?(?:ধন্যবাদ|থ্যাংক\s*ইউ|থ্যাঙ্ক\s*ইউ|থ্যাংকস)\s+(?:জোনি|জনি|জোনী|জনী|জুনি|johnny|johny|zoni|joni)(?:\s*(?:এআই|ai))?|(?:জোনি|জনি|johnny|zoni)\s+(?:অনেক\s+)?(?:ধন্যবাদ|শোনা\s*বন্ধ\s*করো?|কমান্ড\s*মোড\s*(?:বন্ধ|অফ)\s*করো?|stop\s+listening)|(?:শোনা\s*বন্ধ\s*করো?|কমান্ড\s*মোড\s*(?:বন্ধ|অফ)\s*করো?|স্টপ\s*লিসেনিং(?:\s+(?:জোনি|জনি|johnny|zoni))?)|(?:stop\s+listening|stop\s+command\s+mode|exit\s+command\s+mode|close\s+command\s+mode|end\s+command\s+mode)(?:\s+(?:johnny|johny|zoni|joni|zoni\s+ai|please))?|(?:thank\s+you|thanks|bye|goodbye)\s+(?:johnny|johny|jonny|zoni|joni|zonie|zony)(?:\s+ai)?|(?:धन्यवाद|शुक्रिया)\s+(?:ज़ोनी|जोनी|जॉनी)|(?:सुनना\s*बंद\s*करो|कमांड\s*मोड\s*बंद\s*करो))$/i;
 
 /**
  * Strictly detects explicit Continuous Command Mode exit phrases
- * ("ধন্যবাদ জোনি", "Stop Listening", etc.) while rejecting unrelated commands
- * like "Stop the video", "ভিডিওটি স্টপ করো", or "টর্চ বন্ধ করো".
+ * ("ধন্যবাদ জনি", "ধন্যবাদ জোনি", "Thank you Johnny", "Stop Listening", etc.)
+ * while rejecting unrelated commands like "Stop the video" or "টর্চ বন্ধ করো".
  */
 export function isStopCommandModePhrase(rawText: string): boolean {
   const normalized = normalizeWakeText(rawText);
@@ -213,39 +324,46 @@ export interface CallControlActionResult {
   requiresDialerRole?: boolean;
 }
 
-const DEFAULT_ZONI_VARIANTS: ReadonlyArray<readonly [string, number]> = [
-  ['zoni', 1.0],
-  ['zoni ai', 1.0],
-  ['জোনি', 1.0],
-  ['জোনী', 0.98],
-  ['জনি', 0.96],
-  ['জনী', 0.95],
-  ['জুনি', 0.93],
-  ['জুনী', 0.92],
-  ['যোনি', 0.92],
-  ['যনী', 0.9],
-  ['জোনি এআই', 1.0],
-  ['জনি এআই', 0.98],
-  ['জোনি এ আই', 0.98],
-  ['ज़ोनी', 1.0],
-  ['जोनी', 0.96],
-  ['ज़ोनी एआई', 1.0],
-  ['zony', 0.92],
-  ['zonie', 0.92],
-  ['zoney', 0.9],
-  ['zooni', 0.89],
-  ['joni', 0.86],
-  ['jonie', 0.84],
-  ['jony', 0.84],
+interface AliasVariant {
+  phrase: string;
+  weight: number;
+  aliasId: WakeWordAliasId;
+}
+
+const JOHNNY_ALIAS_VARIANTS: readonly AliasVariant[] = [
+  // Secondary multi-word phrases checked first so "Hey Johnny" / "হে জনি" match cleanly as secondary
+  { phrase: 'hey johnny', weight: 1.0, aliasId: 'hey_johnny_en' },
+  { phrase: 'hey johny', weight: 0.96, aliasId: 'hey_johnny_en' },
+  { phrase: 'hey jonny', weight: 0.96, aliasId: 'hey_johnny_en' },
+  { phrase: 'হে জনি', weight: 1.0, aliasId: 'hey_johnny_bn' },
+  { phrase: 'হে জনী', weight: 0.98, aliasId: 'hey_johnny_bn' },
+  { phrase: 'হেই জনি', weight: 0.96, aliasId: 'hey_johnny_bn' },
+  { phrase: 'হেই জনী', weight: 0.95, aliasId: 'hey_johnny_bn' },
+  // Primary single-word phrases
+  { phrase: 'johnny', weight: 1.0, aliasId: 'johnny_en' },
+  { phrase: 'johny', weight: 0.96, aliasId: 'johnny_en' },
+  { phrase: 'jonny', weight: 0.95, aliasId: 'johnny_en' },
+  { phrase: 'জনি', weight: 1.0, aliasId: 'johnny_bn' },
+  { phrase: 'জনী', weight: 0.98, aliasId: 'johnny_bn' },
 ];
 
-const REJECTED_SIMILAR_WORDS = new Set([
+// Strictly reject "Zoni" / "জোনি" and unrelated/confusable words under default Johnny mode
+const REJECTED_WORDS_FOR_JOHNNY = new Set([
+  'zoni',
+  'zony',
+  'zonie',
+  'zoney',
+  'zooni',
+  'জোনি',
+  'জোনী',
+  'জুনি',
+  'জুনী',
+  'যোনি',
+  'ज़ोनी',
   'zone',
   'zones',
   'zoom',
   'zero',
-  'johnny',
-  'johny',
   'soni',
   'sooni',
   'sony',
@@ -256,6 +374,8 @@ const REJECTED_SIMILAR_WORDS = new Set([
   'donny',
   'bonnie',
   'ronnie',
+  'connie',
+  'lonnie',
   'moni',
   'mini',
   'boni',
@@ -265,6 +385,11 @@ const REJECTED_SIMILAR_WORDS = new Set([
   'money',
   'funny',
   'bunny',
+  'john',
+  'jon',
+  'join',
+  'joint',
+  'journey',
   'phone',
   'done',
   'gone',
@@ -275,7 +400,7 @@ const REJECTED_SIMILAR_WORDS = new Set([
   'lone',
 ]);
 
-const OPTIONAL_PREFIXES = [
+const CUSTOM_OPTIONAL_PREFIXES = [
   'hey ',
   'hi ',
   'ok ',
@@ -290,16 +415,18 @@ const OPTIONAL_PREFIXES = [
   'অ্যাই ',
   'শোনো ',
   'আরে ',
-  'हे ',
-  'ओए ',
-  'अरे ',
 ];
 
+/**
+ * Normalizes Unicode (NFC), whitespace, punctuation, and collapses intra-word hyphens
+ * so inputs like `"JOHN-NY"` normalize cleanly to `"johnny"`.
+ */
 export function normalizeWakeText(raw: string): string {
   return String(raw || '')
     .normalize('NFC')
     .trim()
     .toLowerCase()
+    .replace(/(?<=\p{L})-(?=\p{L})/gu, '')
     .replace(/[,.:;!?।\-_"'()]+/g, ' ')
     .replace(/\s+/g, ' ')
     .trim();
@@ -333,6 +460,7 @@ export function evaluateWakeWordCandidate(
       matched: false,
       confidence: 0,
       matchedVariant: '',
+      matchedAliasId: '',
       remainingCommand: '',
       rejectedReason: 'empty_transcript',
     };
@@ -343,82 +471,123 @@ export function evaluateWakeWordCandidate(
       matched: false,
       confidence: 0,
       matchedVariant: '',
+      matchedAliasId: '',
       remainingCommand: '',
       rejectedReason: 'cooldown_active',
     };
   }
 
-  let stripped = clean;
-  for (const prefix of OPTIONAL_PREFIXES) {
-    if (stripped.startsWith(prefix)) {
-      stripped = stripped.slice(prefix.length).trim();
-      break;
-    }
-  }
-
-  const configuredNorm = normalizeWakeText(config.wakePhrase) || 'zoni';
-  const firstToken = stripped.split(' ')[0] || '';
-  if (configuredNorm === 'zoni' && REJECTED_SIMILAR_WORDS.has(firstToken)) {
-    return {
-      matched: false,
-      confidence: 0,
-      matchedVariant: '',
-      remainingCommand: '',
-      rejectedReason: 'wake_phrase_not_present',
-    };
-  }
-
-  const variants: ReadonlyArray<readonly [string, number]> =
-    configuredNorm === 'zoni' ? DEFAULT_ZONI_VARIANTS : [[configuredNorm, 1.0]];
+  const configuredNorm = normalizeWakeText(config.wakePhrase) || 'johnny';
+  const isDefaultJohnnyMode =
+    configuredNorm === 'johnny' ||
+    configuredNorm === 'জনি' ||
+    configuredNorm === 'hey johnny' ||
+    configuredNorm === 'হে জনি';
 
   const safeRecConf =
     recognizerConfidence >= 0.01 && recognizerConfidence <= 1.0 ? recognizerConfidence : 0.85;
 
   let bestVariant = '';
+  let bestAliasId = '';
   let bestScore = 0;
   let remainder = '';
 
-  for (const [variant, baseWeight] of variants) {
-    const vNorm = normalizeWakeText(variant);
-    if (!vNorm) continue;
-
-    if (stripped === vNorm) {
-      const score = Math.min(1, baseWeight * (0.5 + 0.5 * safeRecConf));
-      if (score > bestScore) {
-        bestScore = score;
-        bestVariant = variant;
-        remainder = '';
-      }
-      continue;
+  if (isDefaultJohnnyMode) {
+    const enabledSet = new Set<WakeWordAliasId>(
+      config.enabledAliases !== undefined
+        ? sanitizeWakeWordAliases(config.enabledAliases)
+        : DEFAULT_WAKE_WORD_ALIASES
+    );
+    if (enabledSet.size === 0) {
+      return {
+        matched: false,
+        confidence: 0,
+        matchedVariant: '',
+        matchedAliasId: '',
+        remainingCommand: '',
+        rejectedReason: 'all_aliases_disabled',
+      };
     }
 
-    if (stripped.startsWith(`${vNorm} `)) {
-      const score = Math.min(1, baseWeight * (0.48 + 0.52 * safeRecConf));
-      if (score > bestScore) {
-        bestScore = score;
-        bestVariant = variant;
-        remainder = stripped.slice(vNorm.length).trim();
-      }
-      continue;
-    }
-
-    const words = stripped.split(' ');
+    const firstToken = clean.split(' ')[0] || '';
+    const secondToken = clean.split(' ')[1] || '';
     if (
-      words.length === 1 &&
-      vNorm === configuredNorm &&
-      vNorm.length >= 4 &&
-      /^[a-z]+$/.test(vNorm) &&
-      /^[a-z]+$/.test(stripped) &&
-      stripped[0] === vNorm[0] &&
-      !REJECTED_SIMILAR_WORDS.has(stripped)
+      REJECTED_WORDS_FOR_JOHNNY.has(firstToken) ||
+      ((firstToken === 'hey' || firstToken === 'হে' || firstToken === 'হেই') &&
+        REJECTED_WORDS_FOR_JOHNNY.has(secondToken))
     ) {
-      if (levenshtein(stripped, vNorm) === 1) {
-        const score = Math.min(1, 0.8 * safeRecConf);
+      return {
+        matched: false,
+        confidence: 0,
+        matchedVariant: '',
+        matchedAliasId: '',
+        remainingCommand: '',
+        rejectedReason: 'rejected_confusable_word',
+      };
+    }
+
+    // Match directly against enabled Johnny/জনি & Hey Johnny/হে জনি alias variants
+    for (const entry of JOHNNY_ALIAS_VARIANTS) {
+      if (!enabledSet.has(entry.aliasId)) continue;
+      const vNorm = normalizeWakeText(entry.phrase);
+      if (!vNorm) continue;
+
+      if (clean === vNorm) {
+        const score = Math.min(1, entry.weight * (0.5 + 0.5 * safeRecConf));
         if (score > bestScore) {
           bestScore = score;
-          bestVariant = variant;
+          bestVariant = entry.phrase;
+          bestAliasId = entry.aliasId;
           remainder = '';
         }
+        continue;
+      }
+
+      if (clean.startsWith(`${vNorm} `)) {
+        const score = Math.min(1, entry.weight * (0.48 + 0.52 * safeRecConf));
+        if (score > bestScore) {
+          bestScore = score;
+          bestVariant = entry.phrase;
+          bestAliasId = entry.aliasId;
+          remainder = clean.slice(vNorm.length).trim();
+        }
+        continue;
+      }
+    }
+  } else {
+    // Custom wake phrase mode
+    let stripped = clean;
+    for (const prefix of CUSTOM_OPTIONAL_PREFIXES) {
+      if (stripped.startsWith(prefix)) {
+        stripped = stripped.slice(prefix.length).trim();
+        break;
+      }
+    }
+
+    if (stripped === configuredNorm) {
+      bestScore = Math.min(1, 0.5 + 0.5 * safeRecConf);
+      bestVariant = configuredNorm;
+      bestAliasId = 'custom';
+      remainder = '';
+    } else if (stripped.startsWith(`${configuredNorm} `)) {
+      bestScore = Math.min(1, 0.48 + 0.52 * safeRecConf);
+      bestVariant = configuredNorm;
+      bestAliasId = 'custom';
+      remainder = stripped.slice(configuredNorm.length).trim();
+    } else {
+      const words = stripped.split(' ');
+      if (
+        words.length === 1 &&
+        configuredNorm.length >= 4 &&
+        /^[a-z]+$/.test(configuredNorm) &&
+        /^[a-z]+$/.test(stripped) &&
+        stripped[0] === configuredNorm[0] &&
+        levenshtein(stripped, configuredNorm) === 1
+      ) {
+        bestScore = Math.min(1, 0.8 * safeRecConf);
+        bestVariant = configuredNorm;
+        bestAliasId = 'custom';
+        remainder = '';
       }
     }
   }
@@ -428,6 +597,7 @@ export function evaluateWakeWordCandidate(
       matched: false,
       confidence: 0,
       matchedVariant: '',
+      matchedAliasId: '',
       remainingCommand: '',
       rejectedReason: 'wake_phrase_not_present',
     };
@@ -438,6 +608,7 @@ export function evaluateWakeWordCandidate(
       matched: false,
       confidence: bestScore,
       matchedVariant: bestVariant,
+      matchedAliasId: bestAliasId,
       remainingCommand: '',
       rejectedReason: 'below_confidence_threshold',
     };
@@ -447,6 +618,7 @@ export function evaluateWakeWordCandidate(
     matched: true,
     confidence: bestScore,
     matchedVariant: bestVariant,
+    matchedAliasId: bestAliasId,
     remainingCommand: remainder,
     rejectedReason: '',
   };
@@ -454,12 +626,13 @@ export function evaluateWakeWordCandidate(
 
 export function stripWakePhraseFromCommand(
   rawText: string,
-  wakePhrase: string = DEFAULT_WAKE_WORD_CONFIG.wakePhrase
+  wakePhrase: string = DEFAULT_WAKE_WORD_CONFIG.wakePhrase,
+  enabledAliases: readonly WakeWordAliasId[] = DEFAULT_WAKE_WORD_ALIASES
 ): string {
   const res = evaluateWakeWordCandidate(
     rawText,
     1.0,
-    { wakePhrase, confidenceThreshold: 0.5, cooldownMs: 0 },
+    { wakePhrase, enabledAliases, confidenceThreshold: 0.5, cooldownMs: 0 },
     0
   );
   return res.matched ? res.remainingCommand : rawText.trim();
@@ -474,8 +647,9 @@ export function normalizeVoiceLifecycleState(raw: string | undefined | null): Vo
 
 /**
  * Derives the honest unified 13-state VoiceLifecycleState from actual runtime signals.
- * Never returns CONNECTED unless the live WebSocket is truly connected, and never lets
- * a passive foreground WebSocket error mask an actively listening native background wake-word service.
+ * Never returns CONNECTED unless the live WebSocket is truly connected, never claims
+ * command mode LISTENING before `commandMicrophoneReady` is true, and never lets a passive
+ * foreground WebSocket error mask an actively listening native background wake-word service.
  */
 export function deriveVoiceLifecycleState(params: {
   wsStatus: 'disconnected' | 'connecting' | 'connected' | 'reconnecting' | 'error';
@@ -501,21 +675,31 @@ export function deriveVoiceLifecycleState(params: {
   }
 
   if (wakeWordStatus) {
-    if (wakeWordStatus.backgroundCommandMode) {
+    const commandMicReady =
+      wakeWordStatus.commandMicrophoneReady !== undefined
+        ? Boolean(wakeWordStatus.commandMicrophoneReady)
+        : Boolean(wakeWordStatus.backgroundCommandMode);
+
+    if (commandMicReady) {
       if (
         wakeWordStatus.voiceState === 'SPEAKING' ||
         wakeWordStatus.voiceState === 'LISTENING' ||
         wakeWordStatus.voiceState === 'PROCESSING' ||
-        wakeWordStatus.voiceState === 'CONNECTING' ||
-        wakeWordStatus.voiceState === 'ACTIVATING' ||
-        wakeWordStatus.voiceState === 'WAKE_WORD_DETECTED'
+        wakeWordStatus.voiceState === 'RECONNECTING'
       ) {
         return wakeWordStatus.voiceState;
       }
       return 'LISTENING';
     }
-    if (wakeWordStatus.voiceState === 'WAKE_WORD_DETECTED') return 'WAKE_WORD_DETECTED';
-    if (wakeWordStatus.voiceState === 'ACTIVATING') return 'ACTIVATING';
+    if (
+      wakeWordStatus.voiceState === 'WAKE_WORD_DETECTED' ||
+      wakeWordStatus.voiceState === 'ACTIVATING' ||
+      wakeWordStatus.voiceState === 'SPEAKING' ||
+      wakeWordStatus.voiceState === 'CONNECTING' ||
+      wakeWordStatus.voiceState === 'CONNECTED'
+    ) {
+      return wakeWordStatus.voiceState;
+    }
     if (wakeWordStatus.wakeWordEnabled && wakeWordStatus.listening) {
       return 'WAKE_WORD_LISTENING';
     }
@@ -548,10 +732,10 @@ export type WakeWordSectionBadgeState = VoiceLifecycleState | 'PAUSED' | 'APK ON
 
 /**
  * Derives the dedicated status badge for Settings Section 4:
- * "4. On-Device Wake Word & Background Service (\"Zoni\")".
+ * "4. On-Device Wake Word & Background Service (\"Johnny\" / \"জনি\")".
  *
  * Isolates on-device wake-word & foreground service health from foreground Gemini WebSocket
- * errors so Section 4 only shows ERROR when the wake-word / background service itself has an error.
+ * errors and never claims active command listening until `commandMicrophoneReady` is true.
  */
 export function deriveWakeWordSectionState(params: {
   wakeWordStatus?: WakeWordStatusSnapshot | null;
@@ -564,18 +748,31 @@ export function deriveWakeWordSectionState(params: {
     return bridgeConnected ? 'IDLE' : 'APK ONLY';
   }
 
-  if (wakeWordStatus.backgroundCommandMode) {
+  const commandMicReady =
+    wakeWordStatus.commandMicrophoneReady !== undefined
+      ? Boolean(wakeWordStatus.commandMicrophoneReady)
+      : Boolean(wakeWordStatus.backgroundCommandMode);
+
+  if (commandMicReady) {
     if (
       wakeWordStatus.voiceState === 'SPEAKING' ||
       wakeWordStatus.voiceState === 'LISTENING' ||
       wakeWordStatus.voiceState === 'PROCESSING' ||
-      wakeWordStatus.voiceState === 'CONNECTING' ||
-      wakeWordStatus.voiceState === 'ACTIVATING' ||
-      wakeWordStatus.voiceState === 'WAKE_WORD_DETECTED'
+      wakeWordStatus.voiceState === 'RECONNECTING'
     ) {
       return wakeWordStatus.voiceState;
     }
     return 'LISTENING';
+  }
+
+  if (
+    wakeWordStatus.voiceState === 'WAKE_WORD_DETECTED' ||
+    wakeWordStatus.voiceState === 'ACTIVATING' ||
+    wakeWordStatus.voiceState === 'SPEAKING' ||
+    wakeWordStatus.voiceState === 'CONNECTING' ||
+    wakeWordStatus.voiceState === 'CONNECTED'
+  ) {
+    return wakeWordStatus.voiceState;
   }
 
   if (wakeWordStatus.listening) {

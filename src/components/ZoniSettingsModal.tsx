@@ -14,8 +14,12 @@ import { verifyDirectGeminiApiKey } from '../utils/geminiDirectClient';
 import type { DeviceActionDiagnosticsState } from '../utils/liveToolRelay';
 import { ASSISTANT_TOOL_SPECS } from '../utils/assistantActionRegistry';
 import {
+  DEFAULT_WAKE_WORD_ALIASES,
+  DEFAULT_WAKE_WORD_CONFIG,
+  WAKE_WORD_ALIAS_CATALOG,
   deriveWakeWordErrorReason,
   deriveWakeWordSectionState,
+  type WakeWordAliasId,
   type WakeWordStatusSnapshot,
   type VoiceLifecycleState,
 } from '../utils/voiceLifecycle';
@@ -81,10 +85,13 @@ interface ZoniSettingsModalProps {
   onOpenAccessibilitySettings?: () => void;
   onGeminiKeyChanged?: () => void;
   wakeWordStatus?: WakeWordStatusSnapshot | null;
+  savedWakePhrase?: string;
+  enabledWakeAliases?: readonly WakeWordAliasId[];
   voiceLifecycleState?: VoiceLifecycleState;
   onStartBackgroundWakeWord?: () => void;
   onStopBackgroundWakeWord?: () => void;
   onUpdateWakePhrase?: (phrase: string) => void;
+  onToggleWakeAlias?: (aliasId: WakeWordAliasId) => void;
   onToggleLiveMode?: () => void;
   onOpenBatterySettings?: () => void;
   onRequestMicPermission?: () => void;
@@ -110,10 +117,13 @@ export const ZoniSettingsModal: React.FC<ZoniSettingsModalProps> = ({
   onOpenAccessibilitySettings,
   onGeminiKeyChanged,
   wakeWordStatus,
+  savedWakePhrase,
+  enabledWakeAliases,
   voiceLifecycleState = 'IDLE',
   onStartBackgroundWakeWord,
   onStopBackgroundWakeWord,
   onUpdateWakePhrase,
+  onToggleWakeAlias,
   onToggleLiveMode,
   onOpenBatterySettings,
   onRequestMicPermission,
@@ -121,7 +131,9 @@ export const ZoniSettingsModal: React.FC<ZoniSettingsModalProps> = ({
 }) => {
   const [isEditingCustom, setIsEditingCustom] = useState(false);
   const [customInput, setCustomInput] = useState(selectedAffectionName || 'Boss');
-  const [wakePhraseInput, setWakePhraseInput] = useState(wakeWordStatus?.wakePhrase || 'Zoni');
+  const [wakePhraseInput, setWakePhraseInput] = useState(
+    wakeWordStatus?.wakePhrase || savedWakePhrase || DEFAULT_WAKE_WORD_CONFIG.wakePhrase
+  );
   const [wakePhraseSavedNotice, setWakePhraseSavedNotice] = useState<string | null>(null);
   const [geminiKeyDraft, setGeminiKeyDraft] = useState('');
   const [showDraftKey, setShowDraftKey] = useState(false);
@@ -148,10 +160,11 @@ export const ZoniSettingsModal: React.FC<ZoniSettingsModalProps> = ({
   }, [isOpen]);
 
   useEffect(() => {
-    if (wakeWordStatus?.wakePhrase) {
-      setWakePhraseInput(wakeWordStatus.wakePhrase);
+    const resolved = wakeWordStatus?.wakePhrase || savedWakePhrase;
+    if (resolved) {
+      setWakePhraseInput(resolved);
     }
-  }, [wakeWordStatus?.wakePhrase]);
+  }, [wakeWordStatus?.wakePhrase, savedWakePhrase]);
 
   useEffect(() => {
     if (!isOpen) {
@@ -741,6 +754,24 @@ export const ZoniSettingsModal: React.FC<ZoniSettingsModalProps> = ({
               sectionState: wakeWordSectionState,
               bridgeConnected,
             });
+            const activeAliases: readonly WakeWordAliasId[] =
+              enabledWakeAliases ??
+              wakeWordStatus?.enabledAliases ??
+              DEFAULT_WAKE_WORD_ALIASES;
+            const resolvedSavedPhrase =
+              wakeWordStatus?.wakePhrase ||
+              savedWakePhrase ||
+              DEFAULT_WAKE_WORD_CONFIG.wakePhrase;
+            const activeDetectorPhrase = wakeWordStatus?.activeDetectorPhrase || '';
+            const activeDetectorAliases = wakeWordStatus?.activeDetectorAliases || [];
+            const detectorMatchesSaved =
+              Boolean(activeDetectorPhrase) &&
+              activeDetectorPhrase.toLowerCase() === resolvedSavedPhrase.toLowerCase() &&
+              activeDetectorAliases.length === activeAliases.length &&
+              activeAliases.every((a) => activeDetectorAliases.includes(a));
+            const commandMicReady = Boolean(wakeWordStatus?.commandMicrophoneReady);
+            const geminiBgConnected = Boolean(wakeWordStatus?.geminiConnected);
+            const diagnosticStage = wakeWordStatus?.diagnosticStage || 'IDLE';
             return (
           <section
             data-testid="wake-word-settings-section"
@@ -750,7 +781,7 @@ export const ZoniSettingsModal: React.FC<ZoniSettingsModalProps> = ({
               <div className="flex items-center gap-2 min-w-0">
                 <Mic className="w-4 h-4 text-pink-400 shrink-0" />
                 <h4 className="font-sci-fi text-[11px] text-pink-300 tracking-wider uppercase truncate">
-                  4. On-Device Wake Word &amp; Background Service (&quot;Zoni&quot;)
+                  4. On-Device Wake Word &amp; Background Service (&quot;Johnny&quot; / &quot;জনি&quot;)
                 </h4>
               </div>
               <span
@@ -766,6 +797,8 @@ export const ZoniSettingsModal: React.FC<ZoniSettingsModalProps> = ({
                     ? 'bg-emerald-950/60 border-emerald-500/50 text-emerald-300'
                     : wakeWordSectionState === 'SPEAKING' ||
                       wakeWordSectionState === 'PROCESSING' ||
+                      wakeWordSectionState === 'CONNECTING' ||
+                      wakeWordSectionState === 'ACTIVATING' ||
                       wakeWordSectionState === 'WAKE_WORD_DETECTED' ||
                       wakeWordSectionState === 'PAUSED'
                     ? 'bg-cyan-950/60 border-cyan-500/50 text-cyan-300'
@@ -795,6 +828,8 @@ export const ZoniSettingsModal: React.FC<ZoniSettingsModalProps> = ({
                   className={
                     wakeWordStatus?.listening
                       ? 'text-emerald-400 font-bold'
+                      : commandMicReady
+                      ? 'text-cyan-300 font-bold'
                       : isLiveActive
                       ? 'text-cyan-300 font-bold'
                       : 'text-slate-400 font-bold'
@@ -802,6 +837,8 @@ export const ZoniSettingsModal: React.FC<ZoniSettingsModalProps> = ({
                 >
                   {wakeWordStatus?.listening
                     ? 'LISTENING (ON-DEVICE)'
+                    : commandMicReady
+                    ? 'COMMAND MODE ACTIVE'
                     : isLiveActive
                     ? 'PAUSED FOR LIVE VOICE'
                     : 'NOT LISTENING'}
@@ -839,29 +876,115 @@ export const ZoniSettingsModal: React.FC<ZoniSettingsModalProps> = ({
                     : 'STOPPED'}
                 </span>
               </div>
+              <div className="p-2.5 rounded-lg bg-slate-950/70 border border-cyan-500/15 flex items-center justify-between gap-2">
+                <span className="text-slate-400">DIAGNOSTIC STAGE:</span>
+                <span
+                  data-testid="wake-word-diagnostic-stage"
+                  className="text-cyan-200 font-bold text-right truncate"
+                >
+                  {diagnosticStage}
+                </span>
+              </div>
+              <div className="p-2.5 rounded-lg bg-slate-950/70 border border-cyan-500/15 flex items-center justify-between gap-2">
+                <span className="text-slate-400">COMMAND PIPELINE:</span>
+                <span
+                  data-testid="wake-word-command-pipeline-status"
+                  className={
+                    commandMicReady
+                      ? 'text-emerald-400 font-bold text-right'
+                      : geminiBgConnected
+                      ? 'text-cyan-300 font-bold text-right'
+                      : 'text-slate-400 font-bold text-right'
+                  }
+                >
+                  {commandMicReady
+                    ? 'CMD MIC READY'
+                    : geminiBgConnected
+                    ? 'GEMINI CONNECTED'
+                    : 'STANDBY'}
+                </span>
+              </div>
             </div>
 
             <div className="flex items-center justify-between gap-2 py-1 border-b border-pink-500/10">
               <span className="text-slate-400 flex items-center gap-1.5">
                 <Bell className="w-3.5 h-3.5 text-cyan-400" />
-                <span>NOTIFICATION STATUS:</span>
+                <span>ACTIVE DETECTOR CONFIG:</span>
               </span>
-              <span className="text-cyan-200 font-bold text-right">
-                {wakeWordStatus?.backgroundServiceRunning
-                  ? 'VISIBLE (OPEN ZONI / STOP LISTENING)'
-                  : !deviceDiagnostics?.bridgeConnected
-                  ? 'ANDROID APK ONLY'
-                  : wakeWordStatus?.notificationPermissionGranted === false
-                  ? 'POST_NOTIFICATIONS NEEDED'
-                  : 'INACTIVE'}
+              <span
+                data-testid="wake-active-detector-config"
+                className={
+                  detectorMatchesSaved
+                    ? 'text-emerald-300 font-bold text-right'
+                    : 'text-cyan-200 font-bold text-right'
+                }
+              >
+                {activeDetectorPhrase
+                  ? `"${activeDetectorPhrase}" (${activeDetectorAliases.length}/4 aliases · ${
+                      detectorMatchesSaved ? 'SYNCED' : 'RELOADING'
+                    })`
+                  : !bridgeConnected
+                  ? `"${resolvedSavedPhrase}" (${activeAliases.length}/4 aliases saved)`
+                  : 'DETECTOR INACTIVE'}
               </span>
             </div>
 
-            {/* Configurable Wake Phrase (Default: Zoni) */}
+            {/* Individual Wake Phrase Alias Toggles (Primary: Johnny / জনি, Secondary: Hey Johnny / হে জনি) */}
+            <div className="space-y-2 pt-1">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[10px] text-pink-300/90 uppercase tracking-wider font-bold">
+                  ACTIVE WAKE ALIASES (GREETING: &quot;হ্যাঁ, বলো।&quot;)
+                </span>
+                <span className="text-[10px] text-slate-400">
+                  {activeAliases.length}/{WAKE_WORD_ALIAS_CATALOG.length} ENABLED
+                </span>
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                {WAKE_WORD_ALIAS_CATALOG.map((alias) => {
+                  const isEnabled = activeAliases.includes(alias.id);
+                  return (
+                    <button
+                      key={alias.id}
+                      type="button"
+                      data-testid={`wake-alias-toggle-${alias.id}`}
+                      aria-pressed={isEnabled}
+                      onClick={() => {
+                        onToggleWakeAlias?.(alias.id);
+                        if (vitals.soundFxEnabled) playProceduralSfx('click');
+                      }}
+                      className={`p-2.5 rounded-lg border text-left transition-all cursor-pointer flex items-center justify-between gap-2 ${
+                        isEnabled
+                          ? 'border-emerald-400/60 bg-emerald-950/35 text-emerald-100'
+                          : 'border-slate-800 bg-slate-950/60 text-slate-400 hover:border-pink-500/40'
+                      }`}
+                    >
+                      <div className="min-w-0">
+                        <div className="flex items-center gap-1.5">
+                          <span className="font-hud font-bold text-xs">{alias.label}</span>
+                          <span className="text-[9px] text-slate-400 uppercase">{alias.languageLabel}</span>
+                        </div>
+                        <div className="text-[10px] text-slate-400 truncate mt-0.5">{alias.examples}</div>
+                      </div>
+                      <span
+                        className={`text-[9px] font-bold px-1.5 py-0.5 rounded border shrink-0 ${
+                          isEnabled
+                            ? 'bg-emerald-950 border-emerald-400/50 text-emerald-300'
+                            : 'bg-slate-900 border-slate-700 text-slate-500'
+                        }`}
+                      >
+                        {isEnabled ? 'ON' : 'OFF'}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            {/* Configurable Wake Phrase (Default: Johnny) */}
             <form
               onSubmit={(e) => {
                 e.preventDefault();
-                const cleaned = wakePhraseInput.trim() || 'Zoni';
+                const cleaned = wakePhraseInput.trim() || DEFAULT_WAKE_WORD_CONFIG.wakePhrase;
                 setWakePhraseInput(cleaned);
                 if (onUpdateWakePhrase) {
                   onUpdateWakePhrase(cleaned);
@@ -879,7 +1002,7 @@ export const ZoniSettingsModal: React.FC<ZoniSettingsModalProps> = ({
                 type="text"
                 value={wakePhraseInput}
                 onChange={(e) => setWakePhraseInput(e.target.value)}
-                placeholder="Zoni"
+                placeholder="Johnny"
                 className="flex-1 min-w-0 px-2.5 py-1.5 rounded-lg bg-slate-950 border border-pink-500/40 text-xs text-pink-100 focus:outline-none focus:border-pink-400"
               />
               <button
@@ -892,7 +1015,9 @@ export const ZoniSettingsModal: React.FC<ZoniSettingsModalProps> = ({
             </form>
 
             {wakePhraseSavedNotice && (
-              <p className="text-[11px] font-sans text-emerald-300">{wakePhraseSavedNotice}</p>
+              <p data-testid="wake-phrase-saved-notice" className="text-[11px] font-sans text-emerald-300">
+                {wakePhraseSavedNotice}
+              </p>
             )}
 
             {wakeWordErrorReason && (
@@ -943,7 +1068,7 @@ export const ZoniSettingsModal: React.FC<ZoniSettingsModalProps> = ({
                   className="px-3 py-1.5 rounded-lg border border-emerald-500/50 bg-emerald-950/60 hover:bg-emerald-900/60 text-emerald-200 text-xs font-bold flex items-center gap-1.5 cursor-pointer"
                 >
                   <Power className="w-3.5 h-3.5" />
-                  <span>ENABLE 24H BACKGROUND &quot;ZONI&quot;</span>
+                  <span>ENABLE 24H BACKGROUND &quot;JOHNNY&quot;</span>
                 </button>
               )}
 

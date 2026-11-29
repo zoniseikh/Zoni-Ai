@@ -7,11 +7,15 @@
  */
 
 import type { ToolExecutionReport } from './assistantActionRegistry';
-import type {
-  CallControlActionResult,
-  IncomingCallStatusSnapshot,
-  VoiceLifecycleState,
-  WakeWordStatusSnapshot,
+import {
+  DEFAULT_WAKE_WORD_ALIASES,
+  DEFAULT_WAKE_WORD_CONFIG,
+  sanitizeWakeWordAliases,
+  type CallControlActionResult,
+  type IncomingCallStatusSnapshot,
+  type VoiceLifecycleState,
+  type WakeWordAliasId,
+  type WakeWordStatusSnapshot,
 } from './voiceLifecycle';
 
 export interface NativeAndroidBridge {
@@ -26,10 +30,12 @@ export interface NativeAndroidBridge {
   listInstalledAppsJson?: () => string;
   getRuntimeDiagnosticsJson?: () => string;
 
-  // On-Device ZONI Wake Word & 24-Hour Transparent Background Listening
+  // On-Device JARVIS Wake Word ("Johnny" / "জনি") & 24-Hour Transparent Background Listening
   getWakeWordStatusJson?: () => string;
   setWakeWordEnabled?: (enabled: boolean) => string;
   setWakePhrase?: (phrase: string) => string;
+  setWakeAliasesJson?: (aliasesJson: string) => string;
+  setWakeConfigJson?: (configJson: string) => string;
   startBackgroundWakeWordJson?: () => string;
   stopBackgroundWakeWordJson?: () => string;
   notifyVoiceSessionState?: (state: string) => boolean;
@@ -904,8 +910,63 @@ export function stopNativeBackgroundWakeWord(): WakeWordBridgeResponse {
   }
 }
 
+const LOCAL_WAKE_PHRASE_KEY = 'zoni_wake_phrase';
+const LOCAL_WAKE_ALIASES_KEY = 'zoni_wake_enabled_aliases';
+
+export function loadLocalWakePreferences(): {
+  wakePhrase: string;
+  enabledAliases: WakeWordAliasId[];
+} {
+  if (typeof window === 'undefined') {
+    return {
+      wakePhrase: DEFAULT_WAKE_WORD_CONFIG.wakePhrase,
+      enabledAliases: [...DEFAULT_WAKE_WORD_ALIASES],
+    };
+  }
+  try {
+    const savedPhrase =
+      window.localStorage.getItem(LOCAL_WAKE_PHRASE_KEY)?.trim().slice(0, 32) ||
+      DEFAULT_WAKE_WORD_CONFIG.wakePhrase;
+    const rawAliases = window.localStorage.getItem(LOCAL_WAKE_ALIASES_KEY);
+    let enabledAliases: WakeWordAliasId[] = [...DEFAULT_WAKE_WORD_ALIASES];
+    if (rawAliases !== null) {
+      const parsed = JSON.parse(rawAliases);
+      if (Array.isArray(parsed)) {
+        enabledAliases = sanitizeWakeWordAliases(parsed);
+      }
+    }
+    return { wakePhrase: savedPhrase, enabledAliases };
+  } catch {
+    return {
+      wakePhrase: DEFAULT_WAKE_WORD_CONFIG.wakePhrase,
+      enabledAliases: [...DEFAULT_WAKE_WORD_ALIASES],
+    };
+  }
+}
+
+function saveLocalWakePreferences(params: {
+  wakePhrase?: string;
+  enabledAliases?: readonly WakeWordAliasId[];
+}): void {
+  if (typeof window === 'undefined') return;
+  try {
+    if (params.wakePhrase !== undefined) {
+      window.localStorage.setItem(LOCAL_WAKE_PHRASE_KEY, params.wakePhrase);
+    }
+    if (params.enabledAliases !== undefined) {
+      window.localStorage.setItem(
+        LOCAL_WAKE_ALIASES_KEY,
+        JSON.stringify(sanitizeWakeWordAliases(params.enabledAliases))
+      );
+    }
+  } catch {
+    // ignore storage quota failures
+  }
+}
+
 export function setNativeWakePhrase(phrase: string): WakeWordBridgeResponse {
-  const clean = phrase.trim().slice(0, 32) || 'Zoni';
+  const clean = phrase.trim().slice(0, 32) || DEFAULT_WAKE_WORD_CONFIG.wakePhrase;
+  saveLocalWakePreferences({ wakePhrase: clean });
   const bridge = getNativeAndroidBridge();
   if (!bridge?.setWakePhrase) {
     return {
@@ -922,6 +983,63 @@ export function setNativeWakePhrase(phrase: string): WakeWordBridgeResponse {
       success: false,
       status: 'parse_error',
       message: 'Failed to update wake phrase on Android bridge.',
+    };
+  }
+}
+
+export function setNativeWakeAliases(aliases: readonly WakeWordAliasId[]): WakeWordBridgeResponse {
+  const cleanAliases = sanitizeWakeWordAliases(aliases);
+  saveLocalWakePreferences({ enabledAliases: cleanAliases });
+  const bridge = getNativeAndroidBridge();
+  if (!bridge?.setWakeAliasesJson) {
+    return {
+      success: true,
+      status: 'saved_locally',
+      message: `Wake aliases saved (${cleanAliases.length} active).`,
+    };
+  }
+  try {
+    return JSON.parse(bridge.setWakeAliasesJson(JSON.stringify(cleanAliases))) as WakeWordBridgeResponse;
+  } catch {
+    return {
+      success: false,
+      status: 'parse_error',
+      message: 'Failed to update wake aliases on Android bridge.',
+    };
+  }
+}
+
+export function setNativeWakeConfig(config: {
+  wakePhrase?: string;
+  enabledAliases?: readonly WakeWordAliasId[];
+}): WakeWordBridgeResponse {
+  const cleanPhrase = config.wakePhrase?.trim().slice(0, 32) || undefined;
+  const cleanAliases =
+    config.enabledAliases !== undefined ? sanitizeWakeWordAliases(config.enabledAliases) : undefined;
+  saveLocalWakePreferences({ wakePhrase: cleanPhrase, enabledAliases: cleanAliases });
+  const bridge = getNativeAndroidBridge();
+  if (!bridge?.setWakeConfigJson) {
+    return {
+      success: true,
+      status: 'saved_locally',
+      wakePhrase: cleanPhrase,
+      message: 'Wake configuration saved locally.',
+    };
+  }
+  try {
+    return JSON.parse(
+      bridge.setWakeConfigJson(
+        JSON.stringify({
+          ...(cleanPhrase ? { wakePhrase: cleanPhrase } : {}),
+          ...(cleanAliases !== undefined ? { enabledAliases: cleanAliases } : {}),
+        })
+      )
+    ) as WakeWordBridgeResponse;
+  } catch {
+    return {
+      success: false,
+      status: 'parse_error',
+      message: 'Failed to update wake configuration on Android bridge.',
     };
   }
 }

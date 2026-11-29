@@ -161,7 +161,8 @@ class ZoniLiveSessionClient(
         }
 
         isClosedManually = false
-        if (forceReconnect) {
+        val keyChanged = validation.normalizedKey != lastApiKey
+        if (forceReconnect || keyChanged) {
             nonRetryableError = null
             reconnectAttempt = 0
             modelCandidateIndex = 0
@@ -172,7 +173,7 @@ class ZoniLiveSessionClient(
         lastVoice = voice
         lastLanguage = language
 
-        if (!forceReconnect && ((webSocket != null && isSessionReady) || isConnecting)) return
+        if (!forceReconnect && !keyChanged && ((webSocket != null && isSessionReady) || isConnecting)) return
 
         reconnectJob?.cancel()
         healthyResetJob?.cancel()

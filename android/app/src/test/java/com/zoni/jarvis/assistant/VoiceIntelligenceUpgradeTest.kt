@@ -129,9 +129,9 @@ class VoiceIntelligenceUpgradeTest {
         val sliced = ring.snapshotUtteranceSamples(spanSamples, preRollSamples = 4800)
         assertEquals(spanSamples + 4800, sliced.size)
 
-        assertTrue(WakeWordMatcher.evaluateCandidate("ওহে জোনি", 0.90f).matched)
-        assertTrue(WakeWordMatcher.evaluateCandidate("জোনি ইউটিউব খোলো", 0.90f).matched)
-        assertEquals("ইউটিউব খোলো", WakeWordMatcher.evaluateCandidate("জোনি ইউটিউব খোলো", 0.90f).remainingCommand)
+        assertTrue(WakeWordMatcher.evaluateCandidate("হে জনি", 0.90f).matched)
+        assertTrue(WakeWordMatcher.evaluateCandidate("জনি ইউটিউব খোলো", 0.90f).matched)
+        assertEquals("ইউটিউব খোলো", WakeWordMatcher.evaluateCandidate("জনি ইউটিউব খোলো", 0.90f).remainingCommand)
     }
 
     @Test

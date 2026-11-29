@@ -127,17 +127,22 @@ class VoiceAssistantUpgradeTest {
     fun wakeWordMatcherSupportsExpandedBengaliEnglishVariantsAndRejectsSimilarFalseTriggers() {
         val cfg = WakeWordConfig()
 
-        val bnVariants = listOf("জোনি", "জনি", "জুনি", "হে জোনি", "ও জোনি", "শোনো জোনি", "জোনি এ আই", "Zoni", "Hey Zoni")
+        val bnVariants = listOf(
+            "Johnny", "johnny", "JOHN-NY",
+            "জনি", "জনী",
+            "Hey Johnny", "hey johnny",
+            "হে জনি", "হে জনী", "হেই জনি"
+        )
         for (phrase in bnVariants) {
             val res = WakeWordMatcher.evaluateCandidate(phrase, recognizerConfidence = 0.92f, config = cfg)
             assertTrue("Expected wake match for '$phrase' (rejected: ${res.rejectedReason})", res.matched)
         }
 
-        val withCmd = WakeWordMatcher.evaluateCandidate("হে জোনি, টর্চ জ্বালাও", recognizerConfidence = 0.94f, config = cfg)
+        val withCmd = WakeWordMatcher.evaluateCandidate("হে জনি, টর্চ জ্বালাও", recognizerConfidence = 0.94f, config = cfg)
         assertTrue(withCmd.matched)
         assertEquals("টর্চ জ্বালাও", withCmd.remainingCommand)
 
-        val falseWords = listOf("zone", "johnny", "sony", "sunny", "money", "phone", "hello world")
+        val falseWords = listOf("Zoni", "জোনি", "Hey Zoni", "zone", "sony", "sunny", "money", "phone", "hello world")
         for (word in falseWords) {
             val res = WakeWordMatcher.evaluateCandidate(word, recognizerConfidence = 0.95f, config = cfg)
             assertFalse("Expected strict rejection for '$word'", res.matched)

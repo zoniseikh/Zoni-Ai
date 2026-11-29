@@ -118,6 +118,8 @@ import {
   startNativeBackgroundWakeWord,
   stopNativeBackgroundWakeWord,
   setNativeWakePhrase,
+  setNativeWakeAliases,
+  loadLocalWakePreferences,
   notifyNativeVoiceSessionState,
   pauseNativeWakeWordForVoice,
   resumeNativeWakeWordAfterVoice,
@@ -129,9 +131,12 @@ import {
   requestNativeCallControlRole,
 } from './utils/androidBridge';
 import {
+  DEFAULT_WAKE_WORD_CONFIG,
   deriveVoiceLifecycleState,
   isStopCommandModePhrase,
+  sanitizeWakeWordAliases,
   stripWakePhraseFromCommand,
+  type WakeWordAliasId,
   type WakeWordStatusSnapshot,
   type IncomingCallStatusSnapshot,
   type VoiceLifecycleState,
@@ -371,6 +376,17 @@ export default function App() {
   const [wakeWordStatus, setWakeWordStatus] = useState<WakeWordStatusSnapshot | null>(() =>
     getNativeWakeWordStatus()
   );
+  const [savedWakePhrase, setSavedWakePhrase] = useState<string>(() => {
+    const nativePhrase = getNativeWakeWordStatus()?.wakePhrase?.trim();
+    return nativePhrase || loadLocalWakePreferences().wakePhrase;
+  });
+  const [enabledWakeAliases, setEnabledWakeAliases] = useState<WakeWordAliasId[]>(() => {
+    const nativeAliases = getNativeWakeWordStatus()?.enabledAliases;
+    if (nativeAliases && Array.isArray(nativeAliases)) {
+      return sanitizeWakeWordAliases(nativeAliases);
+    }
+    return loadLocalWakePreferences().enabledAliases;
+  });
   const [incomingCallStatus, setIncomingCallStatus] = useState<IncomingCallStatusSnapshot | null>(
     () => getNativeIncomingCallStatus()
   );
@@ -4953,8 +4969,17 @@ export default function App() {
         return;
       }
 
-      const phrase = detail.wakePhrase || detail.wakeWord || wakeWordStatus?.wakePhrase || 'Zoni';
-      const cleanedRemainder = stripWakePhraseFromCommand(detail.remainingCommand || '', phrase);
+      const phrase =
+        detail.wakePhrase ||
+        detail.wakeWord ||
+        wakeWordStatus?.wakePhrase ||
+        savedWakePhrase ||
+        DEFAULT_WAKE_WORD_CONFIG.wakePhrase;
+      const cleanedRemainder = stripWakePhraseFromCommand(
+        detail.remainingCommand || '',
+        phrase,
+        enabledWakeAliases
+      );
 
       if (cleanedRemainder) {
         // Execute only the stripped command; never pass bare wake word as a command
@@ -4983,20 +5008,28 @@ export default function App() {
       window.removeEventListener('zoni:voice-state-changed', onVoiceStateChanged);
       window.removeEventListener('zoni:wake-word-detected', onWakeWordDetected);
     };
-  }, [startVoiceCapture, wakeWordStatus?.wakePhrase]);
+  }, [startVoiceCapture, wakeWordStatus?.wakePhrase, savedWakePhrase, enabledWakeAliases]);
 
   const handleStartBackgroundWakeWord = useCallback(() => {
     const result = startNativeBackgroundWakeWord();
     const fresh = getNativeWakeWordStatus();
     if (fresh) {
       setWakeWordStatus(fresh);
+      if (fresh.wakePhrase) setSavedWakePhrase(fresh.wakePhrase);
+      if (Array.isArray(fresh.enabledAliases)) {
+        setEnabledWakeAliases(sanitizeWakeWordAliases(fresh.enabledAliases));
+      }
     } else {
       setWakeWordStatus((prev) => ({
         wakeWordEnabled: false,
         backgroundServiceRunning: false,
         listening: false,
-        wakePhrase: prev?.wakePhrase || 'Zoni',
+        wakePhrase: prev?.wakePhrase || savedWakePhrase || DEFAULT_WAKE_WORD_CONFIG.wakePhrase,
+        enabledAliases: enabledWakeAliases,
         voiceState: 'IDLE',
+        diagnosticStage: 'IDLE',
+        commandMicrophoneReady: false,
+        geminiConnected: false,
         micPermissionGranted: false,
         notificationPermissionGranted: false,
         detectorEngine: 'on_device_two_stage_acoustic_gate',
@@ -5010,7 +5043,7 @@ export default function App() {
     if (!result.success && result.message) {
       setLatestTranscript(result.message);
     }
-  }, []);
+  }, [enabledWakeAliases, savedWakePhrase]);
 
   const handleStopBackgroundWakeWord = useCallback(() => {
     stopNativeBackgroundWakeWord();
@@ -5025,34 +5058,61 @@ export default function App() {
               wakeWordEnabled: false,
               backgroundServiceRunning: false,
               listening: false,
+              backgroundCommandMode: false,
+              commandMicrophoneReady: false,
+              geminiConnected: false,
               voiceState: 'DISABLED',
+              diagnosticStage: 'IDLE',
             }
           : null
       );
     }
   }, []);
 
-  const handleUpdateWakePhrase = useCallback((phrase: string) => {
-    const cleaned = phrase.trim() || 'Zoni';
-    setNativeWakePhrase(cleaned);
-    const fresh = getNativeWakeWordStatus();
-    if (fresh) {
-      setWakeWordStatus(fresh);
-    } else {
-      setWakeWordStatus((prev) => ({
-        wakeWordEnabled: prev?.wakeWordEnabled ?? false,
-        backgroundServiceRunning: prev?.backgroundServiceRunning ?? false,
-        listening: prev?.listening ?? false,
-        wakePhrase: cleaned,
-        voiceState: prev?.voiceState || 'IDLE',
-        micPermissionGranted: prev?.micPermissionGranted ?? false,
-        notificationPermissionGranted: prev?.notificationPermissionGranted ?? false,
-        detectorEngine: prev?.detectorEngine || 'on_device_two_stage_acoustic_gate',
-        lastDetectedAtMs: prev?.lastDetectedAtMs ?? 0,
-        lastConfidence: prev?.lastConfidence ?? 0,
-        lastError: prev?.lastError || '',
-      }));
-    }
+  const handleUpdateWakePhrase = useCallback(
+    (phrase: string) => {
+      const cleaned = phrase.trim().slice(0, 32) || DEFAULT_WAKE_WORD_CONFIG.wakePhrase;
+      setSavedWakePhrase(cleaned);
+      setNativeWakePhrase(cleaned);
+      const fresh = getNativeWakeWordStatus();
+      if (fresh) {
+        setWakeWordStatus(fresh);
+      } else {
+        setWakeWordStatus((prev) =>
+          prev
+            ? {
+                ...prev,
+                wakePhrase: cleaned,
+                enabledAliases: enabledWakeAliases,
+              }
+            : null
+        );
+      }
+    },
+    [enabledWakeAliases]
+  );
+
+  const handleToggleWakeAlias = useCallback((aliasId: WakeWordAliasId) => {
+    setEnabledWakeAliases((prev) => {
+      const exists = prev.includes(aliasId);
+      const next = exists ? prev.filter((id) => id !== aliasId) : [...prev, aliasId];
+      const sanitized = sanitizeWakeWordAliases(next);
+      setNativeWakeAliases(sanitized);
+      const fresh = getNativeWakeWordStatus();
+      if (fresh) {
+        setWakeWordStatus(fresh);
+      } else {
+        setWakeWordStatus((prevStatus) =>
+          prevStatus
+            ? {
+                ...prevStatus,
+                enabledAliases: sanitized,
+              }
+            : null
+        );
+      }
+      return sanitized;
+    });
   }, []);
 
   const handleRefreshCallStatus = useCallback(() => {
@@ -5330,10 +5390,13 @@ export default function App() {
           backendHealth={backendHealth}
           deviceDiagnostics={deviceDiagnostics}
           wakeWordStatus={wakeWordStatus}
+          savedWakePhrase={savedWakePhrase}
+          enabledWakeAliases={enabledWakeAliases}
           voiceLifecycleState={voiceLifecycleState}
           onStartBackgroundWakeWord={handleStartBackgroundWakeWord}
           onStopBackgroundWakeWord={handleStopBackgroundWakeWord}
           onUpdateWakePhrase={handleUpdateWakePhrase}
+          onToggleWakeAlias={handleToggleWakeAlias}
           onToggleLiveMode={handleToggleLiveMode}
           onOpenBatterySettings={() => {
             const bridge = getNativeAndroidBridge();

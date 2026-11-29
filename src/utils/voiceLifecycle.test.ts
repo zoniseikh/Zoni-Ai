@@ -13,28 +13,72 @@ import {
   stripWakePhraseFromCommand,
 } from './voiceLifecycle.ts';
 
-test('WakeWordMatcher activates on Zoni in English, Bengali, and Hindi', () => {
-  const en = evaluateWakeWordCandidate('Zoni', 0.92);
+test('WakeWordMatcher activates on Johnny / জনি and Hey Johnny / হে জনি primary and secondary aliases', () => {
+  const en = evaluateWakeWordCandidate('Johnny', 0.92);
   assert.equal(en.matched, true);
+  assert.equal(en.matchedAliasId, 'johnny_en');
   assert.equal(en.remainingCommand, '');
 
-  const bn = evaluateWakeWordCandidate('জোনি', 0.9);
+  const enLower = evaluateWakeWordCandidate('johnny', 0.9);
+  assert.equal(enLower.matched, true);
+  assert.equal(enLower.matchedAliasId, 'johnny_en');
+
+  const enHyphen = evaluateWakeWordCandidate('JOHN-NY', 0.9);
+  assert.equal(enHyphen.matched, true);
+  assert.equal(enHyphen.matchedAliasId, 'johnny_en');
+
+  const bn = evaluateWakeWordCandidate('জনি', 0.9);
   assert.equal(bn.matched, true);
+  assert.equal(bn.matchedAliasId, 'johnny_bn');
   assert.equal(bn.remainingCommand, '');
 
-  const bnWithCmd = evaluateWakeWordCandidate('জোনি, ইউটিউব খোলো', 0.9);
+  const bnLong = evaluateWakeWordCandidate('জনী', 0.9);
+  assert.equal(bnLong.matched, true);
+  assert.equal(bnLong.matchedAliasId, 'johnny_bn');
+
+  const bnWithCmd = evaluateWakeWordCandidate('জনি, ইউটিউব খোলো', 0.9);
   assert.equal(bnWithCmd.matched, true);
   assert.equal(bnWithCmd.remainingCommand, 'ইউটিউব খোলো');
 
-  const hi = evaluateWakeWordCandidate('ज़ोनी', 0.9);
-  assert.equal(hi.matched, true);
-
-  const heyEn = evaluateWakeWordCandidate('Hey Zoni, open WhatsApp', 0.9);
+  const heyEn = evaluateWakeWordCandidate('Hey Johnny, open WhatsApp', 0.9);
   assert.equal(heyEn.matched, true);
+  assert.equal(heyEn.matchedAliasId, 'hey_johnny_en');
   assert.equal(heyEn.remainingCommand, 'open whatsapp');
+
+  const heyEnLower = evaluateWakeWordCandidate('hey johnny', 0.9);
+  assert.equal(heyEnLower.matched, true);
+  assert.equal(heyEnLower.matchedAliasId, 'hey_johnny_en');
+
+  const heyBn = evaluateWakeWordCandidate('হে জনি', 0.9);
+  assert.equal(heyBn.matched, true);
+  assert.equal(heyBn.matchedAliasId, 'hey_johnny_bn');
+
+  const heyBnCmd = evaluateWakeWordCandidate('হে জনি, টর্চ জ্বালাও', 0.9);
+  assert.equal(heyBnCmd.matched, true);
+  assert.equal(heyBnCmd.matchedAliasId, 'hey_johnny_bn');
+  assert.equal(heyBnCmd.remainingCommand, 'টর্চ জ্বালাও');
 });
 
-test('WakeWordMatcher strictly rejects unrelated and similar-sounding speech (false-activation prevention)', () => {
+test('WakeWordMatcher respects individual alias toggles and rejects when all aliases disabled', () => {
+  const withoutHeyEn = {
+    ...DEFAULT_WAKE_WORD_CONFIG,
+    enabledAliases: ['johnny_en', 'johnny_bn', 'hey_johnny_bn'] as const,
+  };
+  assert.equal(evaluateWakeWordCandidate('Hey Johnny', 0.95, withoutHeyEn).matched, false);
+  assert.equal(evaluateWakeWordCandidate('Johnny', 0.95, withoutHeyEn).matched, true);
+  assert.equal(evaluateWakeWordCandidate('জনি', 0.95, withoutHeyEn).matched, true);
+  assert.equal(evaluateWakeWordCandidate('হে জনি', 0.95, withoutHeyEn).matched, true);
+
+  const allOff = {
+    ...DEFAULT_WAKE_WORD_CONFIG,
+    enabledAliases: [] as const,
+  };
+  const offRes = evaluateWakeWordCandidate('Johnny', 0.95, allOff);
+  assert.equal(offRes.matched, false);
+  assert.equal(offRes.rejectedReason, 'all_aliases_disabled');
+});
+
+test('WakeWordMatcher strictly rejects Zoni, unrelated, and similar-sounding speech (false-activation prevention)', () => {
   const unrelatedAndConfusable = [
     'Hello how are you today',
     'Open YouTube please',
@@ -42,8 +86,12 @@ test('WakeWordMatcher strictly rejects unrelated and similar-sounding speech (fa
     'মাকে ফোন করো',
     'Please turn on the flashlight',
     'Receive the call',
-    'johnny',
-    'johny',
+    'Zoni',
+    'zoni',
+    'জোনি',
+    'জোনী',
+    'Hey Zoni',
+    'Hey Zoni open YouTube',
     'soni',
     'sooni',
     'zone',
@@ -56,27 +104,30 @@ test('WakeWordMatcher strictly rejects unrelated and similar-sounding speech (fa
     'funny',
     'bonnie',
     'ronnie',
-    'Hey Johnny open YouTube',
     'Sony TV price',
   ];
   for (const sample of unrelatedAndConfusable) {
     const res = evaluateWakeWordCandidate(sample, 0.99);
     assert.equal(res.matched, false, `Should reject unrelated/similar speech: ${sample}`);
-    assert.equal(res.rejectedReason, 'wake_phrase_not_present');
+    assert.ok(
+      res.rejectedReason === 'rejected_confusable_word' ||
+        res.rejectedReason === 'wake_phrase_not_present',
+      `Unexpected rejection reason for "${sample}": ${res.rejectedReason}`
+    );
   }
 });
 
 test('WakeWordMatcher enforces confidence threshold and duplicate-trigger cooldown', () => {
-  const lowConf = evaluateWakeWordCandidate('zonie', 0.35, DEFAULT_WAKE_WORD_CONFIG, 0, 10000);
+  const lowConf = evaluateWakeWordCandidate('johny', 0.35, DEFAULT_WAKE_WORD_CONFIG, 0, 10000);
   assert.equal(lowConf.matched, false);
   assert.equal(lowConf.rejectedReason, 'below_confidence_threshold');
 
-  const cooled = evaluateWakeWordCandidate('Zoni', 0.95, DEFAULT_WAKE_WORD_CONFIG, 10000, 11000);
+  const cooled = evaluateWakeWordCandidate('Johnny', 0.95, DEFAULT_WAKE_WORD_CONFIG, 10000, 11000);
   assert.equal(cooled.matched, false);
   assert.equal(cooled.rejectedReason, 'cooldown_active');
 
   const afterCooldown = evaluateWakeWordCandidate(
-    'Zoni',
+    'Johnny',
     0.95,
     DEFAULT_WAKE_WORD_CONFIG,
     10000,
@@ -86,28 +137,41 @@ test('WakeWordMatcher enforces confidence threshold and duplicate-trigger cooldo
 });
 
 test('WakeWordMatcher strips wake phrase so wake word alone is never treated as a command', () => {
-  assert.equal(stripWakePhraseFromCommand('Zoni'), '');
-  assert.equal(stripWakePhraseFromCommand('জোনি'), '');
-  assert.equal(stripWakePhraseFromCommand('Zoni, open YouTube'), 'open youtube');
+  assert.equal(stripWakePhraseFromCommand('Johnny'), '');
+  assert.equal(stripWakePhraseFromCommand('JOHN-NY'), '');
+  assert.equal(stripWakePhraseFromCommand('জনি'), '');
+  assert.equal(stripWakePhraseFromCommand('Hey Johnny'), '');
+  assert.equal(stripWakePhraseFromCommand('হে জনি'), '');
+  assert.equal(stripWakePhraseFromCommand('Johnny, open YouTube'), 'open youtube');
+  assert.equal(stripWakePhraseFromCommand('Hey Johnny open YouTube'), 'open youtube');
 });
 
 test('WakeWordMatcher supports future custom configurable wake phrase', () => {
   const customCfg = { wakePhrase: 'Jarvis', confidenceThreshold: 0.72, cooldownMs: 2500 };
   assert.equal(evaluateWakeWordCandidate('Jarvis', 0.9, customCfg).matched, true);
-  assert.equal(evaluateWakeWordCandidate('Zoni', 0.9, customCfg).matched, false);
+  assert.equal(evaluateWakeWordCandidate('Johnny', 0.9, customCfg).matched, false);
+
+  const customZoniCfg = { wakePhrase: 'Zoni', confidenceThreshold: 0.72, cooldownMs: 2500 };
+  assert.equal(evaluateWakeWordCandidate('Zoni', 0.9, customZoniCfg).matched, true);
+  assert.equal(evaluateWakeWordCandidate('Johnny', 0.9, customZoniCfg).matched, false);
 });
 
 test('Background Command Mode wake response constant and stop-phrase detection', () => {
-  assert.equal(WAKE_RESPONSE_PHRASE_BN, 'হ্যাঁ বলো');
+  assert.equal(WAKE_RESPONSE_PHRASE_BN, 'হ্যাঁ, বলো।');
 
   const validStopPhrases = [
+    'ধন্যবাদ জনি',
+    'ধন্যবাদ জনি।',
     'ধন্যবাদ জোনি',
     'ধন্যবাদ জোনি।',
     'অনেক ধন্যবাদ জোনি',
     'ঠিক আছে ধন্যবাদ জনি',
     'Stop Listening',
+    'Stop Listening Johnny',
+    'Johnny stop listening',
     'stop listening zoni',
     'Please stop listening',
+    'Thank you Johnny',
     'Thank you Zoni',
     'শোনা বন্ধ করো',
     'কমান্ড মোড বন্ধ করো',
@@ -132,7 +196,7 @@ test('Background Command Mode wake response constant and stop-phrase detection',
   }
 });
 
-test('VoiceLifecycleState contains all 13 required states and never fakes CONNECTED', () => {
+test('VoiceLifecycleState contains all 13 required states and never fakes CONNECTED or COMMAND MODE ACTIVE', () => {
   assert.equal(ALL_VOICE_LIFECYCLE_STATES.length, 13);
   const notConnected = deriveVoiceLifecycleState({
     wsStatus: 'disconnected',
@@ -157,7 +221,8 @@ test('VoiceLifecycleState contains all 13 required states and never fakes CONNEC
       backgroundServiceRunning: true,
       listening: true,
       backgroundCommandMode: false,
-      wakePhrase: 'Zoni',
+      commandMicrophoneReady: false,
+      wakePhrase: 'Johnny',
       voiceState: 'WAKE_WORD_LISTENING',
       micPermissionGranted: true,
       notificationPermissionGranted: true,
@@ -169,6 +234,29 @@ test('VoiceLifecycleState contains all 13 required states and never fakes CONNEC
   });
   assert.equal(wakeArmed, 'WAKE_WORD_LISTENING');
 
+  // Honest gating: if commandMicrophoneReady is false, never claim LISTENING / COMMAND MODE ACTIVE
+  const bgCommandNotReady = deriveVoiceLifecycleState({
+    wsStatus: 'disconnected',
+    assistantState: 'idle',
+    isLiveActive: false,
+    wakeWordStatus: {
+      wakeWordEnabled: true,
+      backgroundServiceRunning: true,
+      listening: false,
+      backgroundCommandMode: true,
+      commandMicrophoneReady: false,
+      wakePhrase: 'Johnny',
+      voiceState: 'CONNECTING',
+      micPermissionGranted: true,
+      notificationPermissionGranted: true,
+      detectorEngine: 'on_device_two_stage_acoustic_gate',
+      lastDetectedAtMs: 12345,
+      lastConfidence: 0.94,
+      lastError: '',
+    },
+  });
+  assert.equal(bgCommandNotReady, 'CONNECTING');
+
   const bgCommandListening = deriveVoiceLifecycleState({
     wsStatus: 'disconnected',
     assistantState: 'idle',
@@ -178,7 +266,8 @@ test('VoiceLifecycleState contains all 13 required states and never fakes CONNEC
       backgroundServiceRunning: true,
       listening: false,
       backgroundCommandMode: true,
-      wakePhrase: 'Zoni',
+      commandMicrophoneReady: true,
+      wakePhrase: 'Johnny',
       voiceState: 'LISTENING',
       micPermissionGranted: true,
       notificationPermissionGranted: true,
@@ -199,7 +288,8 @@ test('VoiceLifecycleState contains all 13 required states and never fakes CONNEC
       backgroundServiceRunning: true,
       listening: false,
       backgroundCommandMode: true,
-      wakePhrase: 'Zoni',
+      commandMicrophoneReady: true,
+      wakePhrase: 'Johnny',
       voiceState: 'SPEAKING',
       micPermissionGranted: true,
       notificationPermissionGranted: true,

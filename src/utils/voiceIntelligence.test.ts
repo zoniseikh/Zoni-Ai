@@ -125,14 +125,14 @@ test('Scenario 1 & 2: Quiet room wake-word detection for "Zoni" and "জোন�
   const preRollSlice = ring.snapshotUtteranceSamples(readySpanSamples, 4800);
   assert.equal(preRollSlice.length, readySpanSamples + 4800);
 
-  // Stage-2 matcher accepts English "Zoni" and Bengali "জোনি" / "জোনী" / "জনি" / "ওহে জোনি"
-  for (const phrase of ['Zoni', 'zoni', 'Hey Zoni', 'জোনি', 'জোনী', 'জনি', 'ওহে জোনি', 'এই জোনি']) {
+  // Stage-2 matcher accepts English "Johnny" / "JOHN-NY" / "Hey Johnny" and Bengali "জনি" / "জনী" / "হে জনি"
+  for (const phrase of ['Johnny', 'johnny', 'JOHN-NY', 'Hey Johnny', 'hey johnny', 'জনি', 'জনী', 'হে জনি']) {
     const res = evaluateWakeWordCandidate(phrase, 0.9, DEFAULT_WAKE_WORD_CONFIG, 0, 50000);
     assert.equal(res.matched, true, `Expected wake word match for "${phrase}"`);
     assert.equal(stripWakePhraseFromCommand(phrase), '', `Bare wake phrase "${phrase}" must strip to empty`);
   }
 
-  const bnCmd = evaluateWakeWordCandidate('জোনি ইউটিউব খোলো', 0.9, DEFAULT_WAKE_WORD_CONFIG, 0, 50000);
+  const bnCmd = evaluateWakeWordCandidate('জনি ইউটিউব খোলো', 0.9, DEFAULT_WAKE_WORD_CONFIG, 0, 50000);
   assert.equal(bnCmd.matched, true);
   assert.equal(bnCmd.remainingCommand, 'ইউটিউব খোলো');
 });
@@ -224,7 +224,9 @@ test('Scenario 4: Nearby conversation without wake word & long monologues produc
   const nearbyPhrases = [
     'আমি আজকে বাজারে যাচ্ছি',
     'তুমি কখন বাসায় ফিরবে',
-    'Hey Johnny did you see the match',
+    'Zoni',
+    'জোনি',
+    'Hey Zoni did you see the match',
     'My Sony TV is working fine',
     'This danger zone is loud',
     'Honey please pass the water',
@@ -311,11 +313,11 @@ test('Scenario 6: Soft/distant wake word (RMS ~0.016, 180ms) is reliably capture
 // =========================================================================
 test('Scenario 7: Repeated wake calls respect cooldown and prevent overlapping activations', () => {
   const t0 = 100_000;
-  const first = evaluateWakeWordCandidate('Zoni', 0.93, DEFAULT_WAKE_WORD_CONFIG, 0, t0);
+  const first = evaluateWakeWordCandidate('Johnny', 0.93, DEFAULT_WAKE_WORD_CONFIG, 0, t0);
   assert.equal(first.matched, true);
 
   // Immediate repeat 500ms later rejected by cooldown
-  const repeatSoon = evaluateWakeWordCandidate('Zoni', 0.95, DEFAULT_WAKE_WORD_CONFIG, t0, t0 + 500);
+  const repeatSoon = evaluateWakeWordCandidate('Johnny', 0.95, DEFAULT_WAKE_WORD_CONFIG, t0, t0 + 500);
   assert.equal(repeatSoon.matched, false);
   assert.equal(repeatSoon.rejectedReason, 'cooldown_active');
 
@@ -326,7 +328,7 @@ test('Scenario 7: Repeated wake calls respect cooldown and prevent overlapping a
 
   // After cooldown expires in WAKE_WORD_LISTENING state, second call succeeds cleanly
   assert.equal(shouldAcceptWakeTrigger('WAKE_WORD_LISTENING', t0, t0 + 3000), true);
-  const second = evaluateWakeWordCandidate('জোনি', 0.93, DEFAULT_WAKE_WORD_CONFIG, t0, t0 + 3000);
+  const second = evaluateWakeWordCandidate('জনি', 0.93, DEFAULT_WAKE_WORD_CONFIG, t0, t0 + 3000);
   assert.equal(second.matched, true);
 });
 
@@ -348,7 +350,7 @@ test('Scenario 8 & 9: Mic interruption exponential backoff and background lifecy
       wakeWordEnabled: true,
       backgroundServiceRunning: true,
       listening: true,
-      wakePhrase: 'Zoni',
+      wakePhrase: 'Johnny',
       voiceState: 'WAKE_WORD_LISTENING',
       micPermissionGranted: true,
       notificationPermissionGranted: true,
@@ -404,7 +406,7 @@ test('Scenario 10: Real measured per-stage pipeline latency in ms (DSP + wake ga
 
     tracker.markStageStart('wake_word_detection');
     wakeGate.processPcm16Frame(wakePcm.subarray(0, 640));
-    evaluateWakeWordCandidate('জোনি টর্চ লাইট জ্বালাও', 0.92, DEFAULT_WAKE_WORD_CONFIG, 0, 100000 + turn * 5000);
+    evaluateWakeWordCandidate('জনি টর্চ লাইট জ্বালাও', 0.92, DEFAULT_WAKE_WORD_CONFIG, 0, 100000 + turn * 5000);
     tracker.markStageEnd('wake_word_detection');
 
     tracker.markStageStart('command_classification');

@@ -58,7 +58,7 @@ enum class AppLaunchWakeAction {
 
 object BackgroundCommandPolicy {
 
-    const val WAKE_RESPONSE_PHRASE: String = "হ্যাঁ বলো"
+    const val WAKE_RESPONSE_PHRASE: String = "হ্যাঁ, বলো।"
 
     /**
      * Pure deterministic policy deciding whether opening or resuming MainActivity should
@@ -128,6 +128,8 @@ object BackgroundCommandPolicy {
         "বাই জনি",
         // English stop phrases
         "stop listening",
+        "stop listening johnny",
+        "johnny stop listening",
         "stop listening zoni",
         "stop listening zoni ai",
         "zoni stop listening",
@@ -137,6 +139,11 @@ object BackgroundCommandPolicy {
         "exit command mode",
         "close command mode",
         "end command mode",
+        "thank you johnny",
+        "thanks johnny",
+        "johnny thank you",
+        "bye johnny",
+        "goodbye johnny",
         "thank you zoni",
         "thank you zoni ai",
         "thanks zoni",
@@ -147,8 +154,10 @@ object BackgroundCommandPolicy {
         "bye zoni",
         "goodbye zoni",
         // Hindi stop phrases
+        "धन्यवाद जॉनी",
         "धन्यवाद ज़ोनी",
         "धन्यवाद जोनी",
+        "शुक्रिया जॉनी",
         "शुक्रिया ज़ोनी",
         "शुक्रिया जोनी",
         "सुनना बंद करो",
@@ -157,12 +166,12 @@ object BackgroundCommandPolicy {
 
     private val STOP_COMMAND_REGEX = Regex(
         "^(?:(?:ok|okay|alright|please|ঠিক\\s*আছে|আচ্ছা|ওকে)\\s+)?(?:" +
-            "(?:অনেক\\s+)?(?:ধন্যবাদ|থ্যাংক\\s*ইউ|থ্যাঙ্ক\\s*ইউ|থ্যাংকস)\\s+(?:জোনি|জনি|জোনী|জনী|জুনি|zoni|joni)(?:\\s*(?:এআই|ai))?|" +
-            "(?:জোনি|জনি|zoni)\\s+(?:অনেক\\s+)?(?:ধন্যবাদ|শোনা\\s*বন্ধ\\s*করো?|কমান্ড\\s*মোড\\s*(?:বন্ধ|অফ)\\s*করো?|stop\\s+listening)|" +
-            "(?:শোনা\\s*বন্ধ\\s*করো?|কমান্ড\\s*মোড\\s*(?:বন্ধ|অফ)\\s*করো?|স্টপ\\s*লিসেনিং(?:\\s+(?:জোনি|জনি|zoni))?)|" +
-            "(?:stop\\s+listening|stop\\s+command\\s+mode|exit\\s+command\\s+mode|close\\s+command\\s+mode|end\\s+command\\s+mode)(?:\\s+(?:zoni|joni|zoni\\s+ai|please))?|" +
-            "(?:thank\\s+you|thanks|bye|goodbye)\\s+(?:zoni|joni|zonie|zony)(?:\\s+ai)?|" +
-            "(?:धन्यवाद|शुक्रिया)\\s+(?:ज़ोनी|जोनी)|" +
+            "(?:অনেক\\s+)?(?:ধন্যবাদ|থ্যাংক\\s*ইউ|থ্যাঙ্ক\\s*ইউ|থ্যাংকস)\\s+(?:জোনি|জনি|জোনী|জনী|জুনি|johnny|johny|zoni|joni)(?:\\s*(?:এআই|ai))?|" +
+            "(?:জোনি|জনি|johnny|zoni)\\s+(?:অনেক\\s+)?(?:ধন্যবাদ|শোনা\\s*বন্ধ\\s*করো?|কমান্ড\\s*মোড\\s*(?:বন্ধ|অফ)\\s*করো?|stop\\s+listening)|" +
+            "(?:শোনা\\s*বন্ধ\\s*করো?|কমান্ড\\s*মোড\\s*(?:বন্ধ|অফ)\\s*করো?|স্টপ\\s*লিসেনিং(?:\\s+(?:জোনি|জনি|johnny|zoni))?)|" +
+            "(?:stop\\s+listening|stop\\s+command\\s+mode|exit\\s+command\\s+mode|close\\s+command\\s+mode|end\\s+command\\s+mode)(?:\\s+(?:johnny|johny|zoni|joni|zoni\\s+ai|please))?|" +
+            "(?:thank\\s+you|thanks|bye|goodbye)\\s+(?:johnny|johny|jonny|zoni|joni|zonie|zony)(?:\\s+ai)?|" +
+            "(?:धन्यवाद|शुक्रिया)\\s+(?:जॉनी|ज़ोनी|जोनी)|" +
             "(?:सुनना\\s*बंद\\s*करो|कमांड\\s*मोड\\s*बंद\\s*करो)" +
             ")$",
         RegexOption.IGNORE_CASE

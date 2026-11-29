@@ -26,7 +26,7 @@ class BackgroundVoiceAssistantTest {
 
     @Test
     fun wakeResponsePhraseMatchesExactBengaliRequirement() {
-        assertEquals("হ্যাঁ বলো", BackgroundCommandPolicy.WAKE_RESPONSE_PHRASE)
+        assertEquals("হ্যাঁ, বলো।", BackgroundCommandPolicy.WAKE_RESPONSE_PHRASE)
     }
 
     @Test
@@ -36,7 +36,7 @@ class BackgroundVoiceAssistantTest {
             BackgroundAssistantEvent.WakeWordDetected()
         )
         assertEquals(BackgroundAssistantMode.WAKE_GREETING, t1.nextMode)
-        assertEquals("হ্যাঁ বলো", t1.spokenGreeting)
+        assertEquals("হ্যাঁ, বলো।", t1.spokenGreeting)
         assertFalse("MainActivity must NEVER auto-open on wake word", t1.shouldOpenActivity)
         assertFalse("Wake response notification must NEVER be posted", t1.shouldPostWakeNotification)
         assertFalse(t1.shouldStartContinuousMic)
@@ -79,13 +79,18 @@ class BackgroundVoiceAssistantTest {
     @Test
     fun stopCommandModePhrasesRecognizedInBengaliEnglishAndHindi() {
         val validStops = listOf(
+            "ধন্যবাদ জনি",
+            "ধন্যবাদ জনি।",
             "ধন্যবাদ জোনি",
             "ধন্যবাদ জোনি।",
             "অনেক ধন্যবাদ জোনি",
             "ঠিক আছে ধন্যবাদ জনি",
             "Stop Listening",
+            "Stop Listening Johnny",
+            "Johnny stop listening",
             "stop listening zoni",
             "Please stop listening",
+            "Thank you Johnny",
             "Thank you Zoni",
             "শোনা বন্ধ করো",
             "কমান্ড মোড বন্ধ করো",

@@ -124,20 +124,69 @@ class ZoniWebAppInterface(
         val clean = phrase.trim().take(32).ifBlank {
             com.zoni.jarvis.assistant.wakeword.WakeWordConfig.DEFAULT_WAKE_PHRASE
         }
-        preferences.setWakePhraseSync(clean)
-        if (com.zoni.jarvis.assistant.service.ZoniForegroundService.isServiceRunning &&
-            preferences.isWakeWordEnabledSync()
-        ) {
-            return com.zoni.jarvis.assistant.service.ZoniForegroundService.startWakeWordListening(context, clean)
+        return com.zoni.jarvis.assistant.service.ZoniForegroundService.updateWakeConfiguration(
+            context = context,
+            wakePhrase = clean
+        )
+    }
+
+    @JavascriptInterface
+    fun setWakeAliasesJson(aliasesJson: String): String {
+        return try {
+            val arr = JSONArray(aliasesJson)
+            val parsed = buildSet {
+                for (i in 0 until arr.length()) {
+                    val v = arr.optString(i, "").trim()
+                    if (v.isNotEmpty()) add(v)
+                }
+            }
+            com.zoni.jarvis.assistant.service.ZoniForegroundService.updateWakeConfiguration(
+                context = context,
+                enabledAliases = parsed
+            )
+        } catch (e: Exception) {
+            val snap = com.zoni.jarvis.assistant.service.ZoniForegroundService.getCurrentStatusSnapshot(context)
+            JSONObject()
+                .put("success", false)
+                .put("status", "invalid_aliases")
+                .put("message", "Could not parse wake aliases: ${e.javaClass.simpleName}")
+                .put("snapshot", JSONObject(snap.toJson()))
+                .toString()
         }
-        val snap = com.zoni.jarvis.assistant.service.ZoniForegroundService.getCurrentStatusSnapshot(context)
-        return JSONObject()
-            .put("success", true)
-            .put("status", "wake_phrase_updated")
-            .put("wakePhrase", clean)
-            .put("message", "Wake phrase updated to \"$clean\".")
-            .put("snapshot", JSONObject(snap.toJson()))
-            .toString()
+    }
+
+    @JavascriptInterface
+    fun setWakeConfigJson(configJson: String): String {
+        return try {
+            val obj = JSONObject(configJson)
+            val phrase = obj.optString("wakePhrase", "").trim().takeIf { it.isNotEmpty() }
+            val aliases = if (obj.has("enabledAliases")) {
+                val arr = obj.optJSONArray("enabledAliases")
+                buildSet {
+                    if (arr != null) {
+                        for (i in 0 until arr.length()) {
+                            val v = arr.optString(i, "").trim()
+                            if (v.isNotEmpty()) add(v)
+                        }
+                    }
+                }
+            } else {
+                null
+            }
+            com.zoni.jarvis.assistant.service.ZoniForegroundService.updateWakeConfiguration(
+                context = context,
+                wakePhrase = phrase,
+                enabledAliases = aliases
+            )
+        } catch (e: Exception) {
+            val snap = com.zoni.jarvis.assistant.service.ZoniForegroundService.getCurrentStatusSnapshot(context)
+            JSONObject()
+                .put("success", false)
+                .put("status", "invalid_config")
+                .put("message", "Could not parse wake configuration: ${e.javaClass.simpleName}")
+                .put("snapshot", JSONObject(snap.toJson()))
+                .toString()
+        }
     }
 
     @JavascriptInterface
@@ -146,8 +195,9 @@ class ZoniWebAppInterface(
             requestMicAndNotificationPermissionsIfNeeded()
         }
         return com.zoni.jarvis.assistant.service.ZoniForegroundService.startWakeWordListening(
-            context,
-            preferences.getWakePhraseSync()
+            context = context,
+            wakePhrase = preferences.getWakePhraseSync(),
+            enabledAliases = preferences.getEnabledWakeAliasesSync()
         )
     }
 

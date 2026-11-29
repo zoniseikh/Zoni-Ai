@@ -64,8 +64,81 @@ enum class VoiceLifecycleState {
     }
 }
 
+/**
+ * Standardized diagnostic stages logged under tag `ZONI_WAKE_DIAGNOSTIC`
+ * and surfaced directly in Settings Section 4.
+ */
+enum class WakeDiagnosticStage {
+    IDLE,
+    WAKE_SERVICE_RUNNING,
+    MICROPHONE_READY,
+    ACOUSTIC_LISTENING,
+    ACOUSTIC_CANDIDATE,
+    SPEECH_RECOGNITION,
+    TRANSCRIPT_RECEIVED,
+    WAKE_WORD_MATCHED,
+    WAKE_WORD_REJECTED,
+    WAKE_EVENT_EMITTED,
+    BACKGROUND_ACTIVATION,
+    GREETING_STARTED,
+    GREETING_COMPLETED,
+    GEMINI_CONNECTING,
+    GEMINI_CONNECTED,
+    COMMAND_MICROPHONE_READY,
+    COMMAND_RECEIVED,
+    COMMAND_PROCESSED,
+    RETURN_TO_WAKE_LISTENING,
+    RECONNECTING,
+    ERROR
+}
+
+object WakeDiagnosticLogger {
+    const val TAG = "ZONI_WAKE_DIAGNOSTIC"
+
+    fun log(stage: WakeDiagnosticStage, detail: String = "", isError: Boolean = false) {
+        val ts = System.currentTimeMillis()
+        val msg = if (detail.isBlank()) {
+            "ts=$ts stage=${stage.name}"
+        } else {
+            "ts=$ts stage=${stage.name} $detail"
+        }
+        try {
+            if (isError || stage == WakeDiagnosticStage.ERROR) {
+                Log.w(TAG, msg)
+            } else {
+                Log.i(TAG, msg)
+            }
+        } catch (_: Throwable) {
+            // Safe no-op in pure JVM unit tests where android.util.Log is stubbed/unavailable
+        }
+    }
+}
+
+object WakeWordAliasIds {
+    const val JOHNNY_EN = "johnny_en"
+    const val JOHNNY_BN = "johnny_bn"
+    const val HEY_JOHNNY_EN = "hey_johnny_en"
+    const val HEY_JOHNNY_BN = "hey_johnny_bn"
+
+    val ALL_DEFAULT_LIST: List<String> = listOf(
+        JOHNNY_EN,
+        JOHNNY_BN,
+        HEY_JOHNNY_EN,
+        HEY_JOHNNY_BN
+    )
+
+    val ALL_DEFAULT_SET: Set<String> = ALL_DEFAULT_LIST.toSet()
+
+    fun sanitize(raw: Collection<String>?): Set<String> {
+        if (raw == null) return ALL_DEFAULT_SET
+        val filtered = raw.map { it.trim().lowercase() }.filter { it in ALL_DEFAULT_SET }.toSet()
+        return filtered
+    }
+}
+
 data class WakeWordConfig(
     val wakePhrase: String = DEFAULT_WAKE_PHRASE,
+    val enabledAliases: Set<String> = WakeWordAliasIds.ALL_DEFAULT_SET,
     val confidenceThreshold: Float = 0.72f,
     val cooldownMs: Long = 2500L,
     val minUtteranceMs: Long = 150L,
@@ -76,7 +149,7 @@ data class WakeWordConfig(
     val preRollMs: Long = 300L
 ) {
     companion object {
-        const val DEFAULT_WAKE_PHRASE = "Zoni"
+        const val DEFAULT_WAKE_PHRASE = "Johnny"
     }
 }
 
@@ -84,6 +157,7 @@ data class WakeWordMatchResult(
     val matched: Boolean,
     val confidence: Float,
     val matchedVariant: String = "",
+    val matchedAliasId: String = "",
     val remainingCommand: String = "",
     val rejectedReason: String = ""
 )
@@ -97,7 +171,8 @@ data class WakeWordDetectionEvent(
     val verificationLatencyMs: Double = 0.0,
     val recognitionMode: String = "on_device_offline",
     val speakerSimilarity: Float = -1f,
-    val handledInBackgroundService: Boolean = false
+    val handledInBackgroundService: Boolean = false,
+    val matchedAliasId: String = ""
 )
 
 data class WakeWordStatusSnapshot(
@@ -105,7 +180,13 @@ data class WakeWordStatusSnapshot(
     val backgroundServiceRunning: Boolean = false,
     val listening: Boolean = false,
     val wakePhrase: String = WakeWordConfig.DEFAULT_WAKE_PHRASE,
+    val enabledAliases: List<String> = WakeWordAliasIds.ALL_DEFAULT_LIST,
+    val activeDetectorPhrase: String = "",
+    val activeDetectorAliases: List<String> = emptyList(),
     val voiceState: VoiceLifecycleState = VoiceLifecycleState.DISABLED,
+    val diagnosticStage: String = WakeDiagnosticStage.IDLE.name,
+    val commandMicrophoneReady: Boolean = false,
+    val geminiConnected: Boolean = false,
     val micPermissionGranted: Boolean = false,
     val notificationPermissionGranted: Boolean = true,
     val detectorEngine: String = "on_device_two_stage_acoustic_gate",
@@ -121,7 +202,13 @@ data class WakeWordStatusSnapshot(
         .put("backgroundServiceRunning", backgroundServiceRunning)
         .put("listening", listening)
         .put("wakePhrase", wakePhrase)
+        .put("enabledAliases", org.json.JSONArray(enabledAliases))
+        .put("activeDetectorPhrase", activeDetectorPhrase)
+        .put("activeDetectorAliases", org.json.JSONArray(activeDetectorAliases))
         .put("voiceState", voiceState.name)
+        .put("diagnosticStage", diagnosticStage)
+        .put("commandMicrophoneReady", commandMicrophoneReady)
+        .put("geminiConnected", geminiConnected)
         .put("micPermissionGranted", micPermissionGranted)
         .put("notificationPermissionGranted", notificationPermissionGranted)
         .put("detectorEngine", detectorEngine)
@@ -135,65 +222,74 @@ data class WakeWordStatusSnapshot(
 }
 
 /**
- * Pure JVM-testable wake-phrase matcher with Bengali, English, and Hindi pronunciation support,
- * strict unrelated-speech rejection, confidence thresholds, duplicate-trigger cooldown,
- * and wake-phrase stripping so the wake word is never executed as an ordinary user command.
+ * Pure JVM-testable JARVIS-style wake-phrase matcher supporting the default dual wake phrases:
+ * - Primary: "Johnny" (`johnny_en`), "জনি" (`johnny_bn`)
+ * - Secondary: "Hey Johnny" (`hey_johnny_en`), "হে জনি" (`hey_johnny_bn`)
+ *
+ * Strictly distinguishes "Johnny" from "Zoni" and unrelated/confusable words, supports
+ * individual alias toggles, NFC Unicode + intra-word hyphen normalization ("JOHN-NY" -> "johnny"),
+ * confidence thresholds, cooldown deduplication, and wake-phrase stripping.
  */
 object WakeWordMatcher {
 
-    private val DEFAULT_ZONI_VARIANTS = listOf(
-        "zoni" to 1.00f,
-        "zoni ai" to 1.00f,
-        "জোনি" to 1.00f,
-        "জোনী" to 0.98f,
-        "জনি" to 0.96f,
-        "জনী" to 0.95f,
-        "জুনি" to 0.93f,
-        "জুনী" to 0.92f,
-        "যোনি" to 0.92f,
-        "যনী" to 0.90f,
-        "জোনি এআই" to 1.00f,
-        "জনি এআই" to 0.98f,
-        "জোনি এ আই" to 0.98f,
-        "ज़ोनी" to 1.00f,
-        "जोनी" to 0.96f,
-        "ज़ोनी एआई" to 1.00f,
-        "zony" to 0.92f,
-        "zonie" to 0.92f,
-        "zoney" to 0.90f,
-        "zooni" to 0.89f,
-        "joni" to 0.86f,
-        "jonie" to 0.84f,
-        "jony" to 0.84f
+    private data class AliasVariant(
+        val phrase: String,
+        val weight: Float,
+        val aliasId: String
     )
 
-    // Similar-sounding unrelated English/common words that must NEVER trigger Zoni wake word
+    private val JOHNNY_ALIAS_VARIANTS: List<AliasVariant> = listOf(
+        // Secondary multi-word phrases checked first so "Hey Johnny" / "হে জনি" match cleanly as secondary
+        AliasVariant("hey johnny", 1.00f, WakeWordAliasIds.HEY_JOHNNY_EN),
+        AliasVariant("hey johny", 0.96f, WakeWordAliasIds.HEY_JOHNNY_EN),
+        AliasVariant("hey jonny", 0.96f, WakeWordAliasIds.HEY_JOHNNY_EN),
+        AliasVariant("হে জনি", 1.00f, WakeWordAliasIds.HEY_JOHNNY_BN),
+        AliasVariant("হে জনী", 0.98f, WakeWordAliasIds.HEY_JOHNNY_BN),
+        AliasVariant("হেই জনি", 0.96f, WakeWordAliasIds.HEY_JOHNNY_BN),
+        AliasVariant("হেই জনী", 0.95f, WakeWordAliasIds.HEY_JOHNNY_BN),
+        // Primary single-word phrases
+        AliasVariant("johnny", 1.00f, WakeWordAliasIds.JOHNNY_EN),
+        AliasVariant("johny", 0.95f, WakeWordAliasIds.JOHNNY_EN),
+        AliasVariant("jonny", 0.95f, WakeWordAliasIds.JOHNNY_EN),
+        AliasVariant("জনি", 1.00f, WakeWordAliasIds.JOHNNY_BN),
+        AliasVariant("জনী", 0.98f, WakeWordAliasIds.JOHNNY_BN)
+    )
+
+    private val DEFAULT_JOHNNY_PHRASES = setOf(
+        "johnny", "johny", "jonny", "জনি", "জনী",
+        "hey johnny", "হে জনি", "হে জনী"
+    )
+
+    // Similar-sounding unrelated words (including "zoni") that must NEVER falsely trigger "Johnny"
     private val REJECTED_SIMILAR_WORDS = setOf(
+        "zoni", "zony", "zonie", "zoney", "zooni", "জোনি", "জোনী",
         "zone", "zones", "zoom", "zero",
-        "johnny", "johny", "soni", "sooni", "sony",
+        "soni", "sooni", "sony", "sonny",
         "tony", "pony", "bony", "bonny", "donny", "bonnie", "ronnie",
         "moni", "mini", "boni", "roni", "sunny",
         "honey", "money", "funny", "bunny", "phone",
-        "done", "gone", "none", "bone", "cone", "tone", "lone"
-    )
-
-    private val OPTIONAL_PREFIXES = listOf(
-        "hey ", "hi ", "ok ", "okay ", "hello ",
-        "ওহে ", "হেই ", "হে ", "হ্যালো ", "ও ", "এই ", "অ্যাই ", "শোনো ", "আরে ",
-        "हे ", "ओए ", "अरे "
+        "done", "gone", "none", "bone", "cone", "tone", "lone",
+        "journey", "january", "join", "joint"
     )
 
     fun normalizeText(raw: String): String {
         val nfc = Normalizer.normalize(raw, Normalizer.Form.NFC)
         return nfc.trim()
             .lowercase()
+            // Collapse intra-word hyphens (e.g., "JOHN-NY" -> "johnny") before splitting punctuation
+            .replace(Regex("(?<=\\p{L})-(?=\\p{L})"), "")
             .replace(Regex("[,.:;!?।\\-_\"'()]+"), " ")
             .replace(Regex("\\s+"), " ")
             .trim()
     }
 
+    fun isDefaultJohnnyConfig(wakePhrase: String): Boolean {
+        val norm = normalizeText(wakePhrase)
+        return norm.isEmpty() || norm in DEFAULT_JOHNNY_PHRASES
+    }
+
     /**
-     * Evaluates a local recognition candidate against the configured wake phrase.
+     * Evaluates a local recognition candidate against the configured wake phrase and enabled aliases.
      * Applies strict prefix/exact matching, confidence thresholds, false-positive word rejection,
      * and duplicate-trigger cooldown.
      */
@@ -213,17 +309,24 @@ object WakeWordMatcher {
             return WakeWordMatchResult(matched = false, confidence = 0f, rejectedReason = "cooldown_active")
         }
 
-        var stripped = clean
-        for (prefix in OPTIONAL_PREFIXES) {
-            if (stripped.startsWith(prefix)) {
-                stripped = stripped.removePrefix(prefix).trim()
-                break
+        val configuredNorm = normalizeText(config.wakePhrase).ifBlank { "johnny" }
+        val useDefaultJohnny = isDefaultJohnnyConfig(configuredNorm)
+
+        val candidates: List<AliasVariant> = if (useDefaultJohnny) {
+            if (config.enabledAliases.isEmpty()) {
+                return WakeWordMatchResult(
+                    matched = false,
+                    confidence = 0f,
+                    rejectedReason = "all_aliases_disabled"
+                )
             }
+            JOHNNY_ALIAS_VARIANTS.filter { it.aliasId in config.enabledAliases }
+        } else {
+            listOf(AliasVariant(configuredNorm, 1.0f, "custom"))
         }
 
-        val configuredNorm = normalizeText(config.wakePhrase).ifBlank { "zoni" }
-        val firstToken = stripped.substringBefore(" ")
-        if (configuredNorm == "zoni" && firstToken in REJECTED_SIMILAR_WORDS) {
+        val firstToken = clean.substringBefore(" ")
+        if (useDefaultJohnny && firstToken in REJECTED_SIMILAR_WORDS) {
             return WakeWordMatchResult(
                 matched = false,
                 confidence = 0f,
@@ -231,62 +334,37 @@ object WakeWordMatcher {
             )
         }
 
-        val variants: List<Pair<String, Float>> = if (configuredNorm == "zoni") {
-            DEFAULT_ZONI_VARIANTS
-        } else {
-            listOf(configuredNorm to 1.0f)
-        }
-
         val safeRecConf = if (recognizerConfidence in 0.01f..1.0f) recognizerConfidence else 0.85f
 
         var bestVariant = ""
+        var bestAliasId = ""
         var bestScore = 0f
         var remainder = ""
 
-        for ((variant, baseWeight) in variants) {
-            val vNorm = normalizeText(variant)
+        for (candidate in candidates) {
+            val vNorm = normalizeText(candidate.phrase)
             if (vNorm.isEmpty()) continue
 
-            // Exact wake phrase match (e.g., "Zoni" / "জোনি")
-            if (stripped == vNorm) {
-                val score = min(1f, baseWeight * (0.5f + 0.5f * safeRecConf))
-                if (score > bestScore) {
+            // Exact wake phrase match (e.g., "Johnny", "JOHN-NY", "জনি", "Hey Johnny", "হে জনি")
+            if (clean == vNorm) {
+                val score = min(1f, candidate.weight * (0.5f + 0.5f * safeRecConf))
+                if (score > bestScore || (score == bestScore && vNorm.length > bestVariant.length)) {
                     bestScore = score
-                    bestVariant = variant
+                    bestVariant = candidate.phrase
+                    bestAliasId = candidate.aliasId
                     remainder = ""
                 }
                 continue
             }
 
-            // Wake phrase at start followed by command (e.g., "Zoni open YouTube", "জোনি ইউটিউব খোলো")
-            if (stripped.startsWith("$vNorm ")) {
-                val score = min(1f, baseWeight * (0.48f + 0.52f * safeRecConf))
-                if (score > bestScore) {
+            // Wake phrase at start followed by command (e.g., "Hey Johnny open YouTube", "জনি ইউটিউব খোলো")
+            if (clean.startsWith("$vNorm ")) {
+                val score = min(1f, candidate.weight * (0.48f + 0.52f * safeRecConf))
+                if (score > bestScore || (score == bestScore && vNorm.length > bestVariant.length)) {
                     bestScore = score
-                    bestVariant = variant
-                    remainder = stripped.removePrefix(vNorm).trim()
-                }
-                continue
-            }
-
-            // Tight single-token edit distance == 1 ONLY against primary wake phrase with same starting letter
-            val words = stripped.split(" ")
-            if (words.size == 1 &&
-                vNorm == configuredNorm &&
-                vNorm.length >= 4 &&
-                vNorm.all { it in 'a'..'z' } &&
-                stripped.all { it in 'a'..'z' } &&
-                stripped.firstOrNull() == vNorm.firstOrNull() &&
-                stripped !in REJECTED_SIMILAR_WORDS
-            ) {
-                val dist = levenshtein(stripped, vNorm)
-                if (dist == 1) {
-                    val score = min(1f, 0.80f * safeRecConf)
-                    if (score > bestScore) {
-                        bestScore = score
-                        bestVariant = variant
-                        remainder = ""
-                    }
+                    bestVariant = candidate.phrase
+                    bestAliasId = candidate.aliasId
+                    remainder = clean.removePrefix(vNorm).trim()
                 }
             }
         }
@@ -304,6 +382,7 @@ object WakeWordMatcher {
                 matched = false,
                 confidence = bestScore,
                 matchedVariant = bestVariant,
+                matchedAliasId = bestAliasId,
                 rejectedReason = "below_confidence_threshold"
             )
         }
@@ -312,6 +391,7 @@ object WakeWordMatcher {
             matched = true,
             confidence = bestScore,
             matchedVariant = bestVariant,
+            matchedAliasId = bestAliasId,
             remainingCommand = remainder
         )
     }
@@ -319,29 +399,22 @@ object WakeWordMatcher {
     /**
      * Strips the wake phrase prefix so the wake phrase alone is NEVER sent as a user command.
      */
-    fun stripWakePhrase(rawText: String, wakePhrase: String = WakeWordConfig.DEFAULT_WAKE_PHRASE): String {
+    fun stripWakePhrase(
+        rawText: String,
+        wakePhrase: String = WakeWordConfig.DEFAULT_WAKE_PHRASE,
+        enabledAliases: Set<String> = WakeWordAliasIds.ALL_DEFAULT_SET
+    ): String {
         val result = evaluateCandidate(
             rawTranscript = rawText,
             recognizerConfidence = 1.0f,
-            config = WakeWordConfig(wakePhrase = wakePhrase, confidenceThreshold = 0.5f, cooldownMs = 0L)
+            config = WakeWordConfig(
+                wakePhrase = wakePhrase,
+                enabledAliases = enabledAliases,
+                confidenceThreshold = 0.5f,
+                cooldownMs = 0L
+            )
         )
         return if (result.matched) result.remainingCommand else rawText.trim()
-    }
-
-    private fun levenshtein(a: String, b: String): Int {
-        val dp = Array(a.length + 1) { IntArray(b.length + 1) }
-        for (i in 0..a.length) dp[i][0] = i
-        for (j in 0..b.length) dp[0][j] = j
-        for (i in 1..a.length) {
-            for (j in 1..b.length) {
-                val cost = if (a[i - 1] == b[j - 1]) 0 else 1
-                dp[i][j] = min(
-                    min(dp[i - 1][j] + 1, dp[i][j - 1] + 1),
-                    dp[i - 1][j - 1] + cost
-                )
-            }
-        }
-        return dp[a.length][b.length]
     }
 }
 
@@ -646,6 +719,12 @@ class ZoniWakeWordEngine(
     @Volatile
     private var config: WakeWordConfig = WakeWordConfig()
 
+    val activeConfig: WakeWordConfig
+        get() = config
+
+    val isDetectorActive: Boolean
+        get() = isRunning && !isPausedForConversation
+
     @Volatile
     private var isRunning: Boolean = false
 
@@ -662,6 +741,9 @@ class ZoniWakeWordEngine(
     private var offlineLanguagePackUnavailable: Boolean = false
 
     @Volatile
+    private var audioSourcePipeUnsupported: Boolean = false
+
+    @Volatile
     var currentRecognitionMode: String = MODE_ON_DEVICE_OFFLINE
         private set
 
@@ -674,6 +756,7 @@ class ZoniWakeWordEngine(
     private var onDetectedCallback: ((WakeWordDetectionEvent) -> Unit)? = null
     private var onErrorCallback: ((String) -> Unit)? = null
     private var onStateChangedCallback: ((listening: Boolean, recovering: Boolean, detail: String) -> Unit)? = null
+    private var onDiagnosticStageCallback: ((stage: WakeDiagnosticStage, detail: String) -> Unit)? = null
 
     private val _isListening = MutableStateFlow(false)
     val isListening: StateFlow<Boolean> = _isListening.asStateFlow()
@@ -682,6 +765,17 @@ class ZoniWakeWordEngine(
         listener: ((listening: Boolean, recovering: Boolean, detail: String) -> Unit)?
     ) {
         onStateChangedCallback = listener
+    }
+
+    fun setDiagnosticStageListener(
+        listener: ((stage: WakeDiagnosticStage, detail: String) -> Unit)?
+    ) {
+        onDiagnosticStageCallback = listener
+    }
+
+    private fun emitDiagnostic(stage: WakeDiagnosticStage, detail: String = "", isError: Boolean = false) {
+        WakeDiagnosticLogger.log(stage, detail, isError)
+        onDiagnosticStageCallback?.invoke(stage, detail)
     }
 
     override fun start(
@@ -694,7 +788,9 @@ class ZoniWakeWordEngine(
             Manifest.permission.RECORD_AUDIO
         ) == PackageManager.PERMISSION_GRANTED
         if (!hasMic) {
-            onError("Microphone permission (RECORD_AUDIO) is required for ZONI wake-word listening.")
+            val err = "Microphone permission (RECORD_AUDIO) is required for wake-word listening."
+            emitDiagnostic(WakeDiagnosticStage.ERROR, "reason=record_audio_permission_missing", isError = true)
+            onError(err)
             return false
         }
 
@@ -770,6 +866,11 @@ class ZoniWakeWordEngine(
         recoveryJob?.cancel()
         val attempt = (++consecutiveRecoveryAttempts).coerceAtMost(MAX_MIC_RECOVERY_ATTEMPTS + 1)
         if (attempt > MAX_MIC_RECOVERY_ATTEMPTS) {
+            emitDiagnostic(
+                WakeDiagnosticStage.ERROR,
+                "reason=mic_recovery_exhausted attempts=$MAX_MIC_RECOVERY_ATTEMPTS",
+                isError = true
+            )
             Log.w(TAG, "Wake-word mic recovery exhausted after $MAX_MIC_RECOVERY_ATTEMPTS attempts: $reason")
             _isListening.value = false
             onStateChangedCallback?.invoke(false, false, reason)
@@ -777,6 +878,10 @@ class ZoniWakeWordEngine(
             return false
         }
         val backoffMs = WakeWordLifecycleGuard.computeMicRecoveryBackoffMs(attempt)
+        emitDiagnostic(
+            WakeDiagnosticStage.RECONNECTING,
+            "attempt=$attempt backoffMs=$backoffMs"
+        )
         Log.i(TAG, "Scheduling wake-word mic recovery #$attempt in ${backoffMs}ms ($reason)")
         _isListening.value = false
         onStateChangedCallback?.invoke(false, true, reason)
@@ -790,7 +895,7 @@ class ZoniWakeWordEngine(
     }
 
     @SuppressLint("MissingPermission")
-    private fun createBestAudioRecord(bufferBytes: Int): Pair<AudioRecord?, String> {
+    private fun createBestAudioRecord(bufferBytes: Int): Triple<AudioRecord?, Int, String> {
         val sources = intArrayOf(
             MediaRecorder.AudioSource.VOICE_RECOGNITION,
             MediaRecorder.AudioSource.MIC,
@@ -816,7 +921,7 @@ class ZoniWakeWordEngine(
                     if (source != MediaRecorder.AudioSource.VOICE_RECOGNITION) {
                         Log.i(TAG, "Wake-word AudioRecord initialized via fallback AudioSource=$source")
                     }
-                    return candidate to ""
+                    return Triple(candidate, source, "")
                 }
                 lastReason = "AudioRecord source=$source not initialized (hardware busy or restricted)."
                 try {
@@ -825,7 +930,7 @@ class ZoniWakeWordEngine(
                 }
             }
         }
-        return null to lastReason
+        return Triple(null, -1, lastReason)
     }
 
     @SuppressLint("MissingPermission")
@@ -838,6 +943,7 @@ class ZoniWakeWordEngine(
 
         if (isPhoneCallActive()) {
             _isListening.value = false
+            emitDiagnostic(WakeDiagnosticStage.RECONNECTING, "reason=phone_call_active")
             onStateChangedCallback?.invoke(false, true, "Paused during active phone call — will resume automatically.")
             recoveryJob = scope.launch {
                 while (isActive && isRunning && !isPausedForConversation && isPhoneCallActive()) {
@@ -858,13 +964,14 @@ class ZoniWakeWordEngine(
         )
         if (minBuf <= 0) {
             val err = "AudioRecord buffer initialization failed on this device (minBuf=$minBuf)."
+            emitDiagnostic(WakeDiagnosticStage.ERROR, "reason=audio_record_min_buffer_invalid minBuf=$minBuf", isError = true)
             onStateChangedCallback?.invoke(false, false, err)
             onErrorCallback?.invoke(err)
             return false
         }
 
         val bufferBytes = max(minBuf * 2, FRAME_SAMPLES * 4)
-        val (recorder, initError) = createBestAudioRecord(bufferBytes)
+        val (recorder, selectedSource, initError) = createBestAudioRecord(bufferBytes)
         if (recorder == null) {
             return scheduleMicRecovery(initError.ifBlank { "Microphone hardware is busy or preempted by another app." })
         }
@@ -874,10 +981,19 @@ class ZoniWakeWordEngine(
             recorder.startRecording()
             consecutiveRecoveryAttempts = 0
             _isListening.value = true
+            emitDiagnostic(
+                WakeDiagnosticStage.MICROPHONE_READY,
+                "source=$selectedSource sampleRate=$SAMPLE_RATE phrase=${config.wakePhrase} aliases=${config.enabledAliases.size}"
+            )
+            emitDiagnostic(
+                WakeDiagnosticStage.ACOUSTIC_LISTENING,
+                "phrase=${config.wakePhrase} aliases=${config.enabledAliases.sorted().joinToString(",")}"
+            )
             onStateChangedCallback?.invoke(true, false, "")
             preRollBuffer.clear()
             val gate = AcousticWakeGate(config = config, sampleRateHz = SAMPLE_RATE)
-            val supportsAudioSourcePipe = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU
+            val supportsAudioSourcePipe = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                !audioSourcePipeUnsupported
 
             captureJob = scope.launch {
                 val frame = ShortArray(FRAME_SAMPLES)
@@ -915,8 +1031,8 @@ class ZoniWakeWordEngine(
                     preRollBuffer.write(frame, read)
                     val analysis = gate.processPcm16Frame(frame, read)
 
-                    // Android 13+: wait for full wake-sized burst, then slice ONLY [300ms pre-roll + utterance]
-                    // Android 8–12: hand off quickly on early onset (~80ms) to pre-warmed SpeechRecognizer
+                    // Android 13+ (when pipe supported): wait for full wake-sized burst, then slice ONLY [300ms pre-roll + utterance]
+                    // Android 8–12 (or OEM pipe fallback): hand off quickly on early onset (~80ms) to pre-warmed SpeechRecognizer
                     val shouldVerify = if (supportsAudioSourcePipe) {
                         analysis.candidateReady
                     } else {
@@ -949,11 +1065,19 @@ class ZoniWakeWordEngine(
                                     )
                                     speakerScore = spkRes.similarityScore
                                     if (!spkRes.shouldAllowCommand) {
-                                        Log.i(TAG, "Strict speaker check skipped non-primary wake burst (score=${spkRes.similarityScore})")
+                                        emitDiagnostic(
+                                            WakeDiagnosticStage.WAKE_WORD_REJECTED,
+                                            "reason=speaker_verification_strict_reject"
+                                        )
                                         continue
                                     }
                                 }
                             }
+
+                            emitDiagnostic(
+                                WakeDiagnosticStage.ACOUSTIC_CANDIDATE,
+                                "pipe=$supportsAudioSourcePipe spanSamples=${analysis.utteranceSpanSamples}"
+                            )
 
                             isVerifyingPhrase = true
                             val capturedPcmBytes = if (supportsAudioSourcePipe) {
@@ -966,10 +1090,13 @@ class ZoniWakeWordEngine(
                                 null
                             }
                             stopAcousticRecorderOnly()
+                            val localeOrder = buildVerificationLocaleOrder(config)
                             triggerBoundedVerification(
                                 preRollPcmBytes = capturedPcmBytes,
                                 speakerSimilarity = speakerScore,
-                                allowOnlineFallback = offlineLanguagePackUnavailable
+                                allowOnlineFallback = offlineLanguagePackUnavailable,
+                                localeOrder = localeOrder,
+                                localeIndex = 0
                             )
                             break
                         }
@@ -981,6 +1108,25 @@ class ZoniWakeWordEngine(
             Log.e(TAG, "Failed to start AudioRecord recording", e)
             stopAcousticRecorderOnly()
             scheduleMicRecovery("Microphone capture interrupted: ${e.message ?: e.javaClass.simpleName}")
+        }
+    }
+
+    private fun buildVerificationLocaleOrder(cfg: WakeWordConfig): List<String> {
+        val normPhrase = WakeWordMatcher.normalizeText(cfg.wakePhrase)
+        val isJohnnyDefault = normPhrase.isEmpty() || normPhrase == "johnny" || normPhrase == "জনি"
+        if (!isJohnnyDefault) {
+            val hasBengaliChar = cfg.wakePhrase.any { it in '\u0980'..'\u09FF' }
+            return if (hasBengaliChar) listOf("bn-BD", "en-US") else listOf("en-US", "bn-BD")
+        }
+        val enEnabled = WakeWordAliasIds.JOHNNY_EN in cfg.enabledAliases ||
+            WakeWordAliasIds.HEY_JOHNNY_EN in cfg.enabledAliases
+        val bnEnabled = WakeWordAliasIds.JOHNNY_BN in cfg.enabledAliases ||
+            WakeWordAliasIds.HEY_JOHNNY_BN in cfg.enabledAliases
+        return when {
+            enEnabled && bnEnabled -> listOf("en-US", "bn-BD")
+            enEnabled -> listOf("en-US")
+            bnEnabled -> listOf("bn-BD")
+            else -> listOf("en-US", "bn-BD")
         }
     }
 
@@ -998,8 +1144,11 @@ class ZoniWakeWordEngine(
     private fun triggerBoundedVerification(
         preRollPcmBytes: ByteArray? = null,
         speakerSimilarity: Float = -1f,
-        allowOnlineFallback: Boolean = false
+        allowOnlineFallback: Boolean = false,
+        localeOrder: List<String> = buildVerificationLocaleOrder(config),
+        localeIndex: Int = 0
     ) {
+        val activeLocale = localeOrder.getOrElse(localeIndex) { "en-US" }
         val verifyStartNs = System.nanoTime()
         mainHandler.post {
             if (!isRunning || isPausedForConversation) {
@@ -1010,6 +1159,7 @@ class ZoniWakeWordEngine(
             val recognizer = getOrCreatePersistentRecognizer(forceSystemFallback = allowOnlineFallback)
             if (recognizer == null) {
                 isVerifyingPhrase = false
+                emitDiagnostic(WakeDiagnosticStage.ERROR, "reason=speech_recognizer_unavailable", isError = true)
                 onErrorCallback?.invoke("SpeechRecognizer is unavailable on this Android device.")
                 scope.launch {
                     delay(1200L)
@@ -1025,10 +1175,36 @@ class ZoniWakeWordEngine(
                 MODE_SYSTEM_ONLINE_FALLBACK
             }
 
-            val timeoutMs = if (preRollPcmBytes != null) VERIFY_PIPE_WINDOW_MS else VERIFY_LIVE_WINDOW_MS
+            val useAudioPipe = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                !audioSourcePipeUnsupported &&
+                preRollPcmBytes != null &&
+                preRollPcmBytes.isNotEmpty()
+
+            emitDiagnostic(
+                WakeDiagnosticStage.SPEECH_RECOGNITION,
+                "locale=$activeLocale mode=$currentRecognitionMode pipe=$useAudioPipe pass=${localeIndex + 1}/${localeOrder.size}"
+            )
+
+            val timeoutMs = if (useAudioPipe) VERIFY_PIPE_WINDOW_MS else VERIFY_LIVE_WINDOW_MS
             val timeoutRunnable = Runnable {
                 if (isVerifyingPhrase) {
                     cancelVerifierSessionOnly()
+                    if (preRollPcmBytes != null &&
+                        !audioSourcePipeUnsupported &&
+                        localeIndex + 1 < localeOrder.size &&
+                        isRunning &&
+                        !isPausedForConversation
+                    ) {
+                        triggerBoundedVerification(
+                            preRollPcmBytes = preRollPcmBytes,
+                            speakerSimilarity = speakerSimilarity,
+                            allowOnlineFallback = allowOnlineFallback,
+                            localeOrder = localeOrder,
+                            localeIndex = localeIndex + 1
+                        )
+                        return@Runnable
+                    }
+                    emitDiagnostic(WakeDiagnosticStage.WAKE_WORD_REJECTED, "reason=verification_timeout locale=$activeLocale")
                     isVerifyingPhrase = false
                     if (isRunning && !isPausedForConversation) {
                         startAcousticGateLoop()
@@ -1049,7 +1225,20 @@ class ZoniWakeWordEngine(
                     val elapsedMs = ((System.nanoTime() - verifyStartNs).coerceAtLeast(0L)) / 1_000_000.0
                     val matches = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION).orEmpty()
                     val scores = results?.getFloatArray(SpeechRecognizer.CONFIDENCE_SCORES)
-                    handleVerificationCandidates(matches, scores, elapsedMs, speakerSimilarity)
+                    emitDiagnostic(
+                        WakeDiagnosticStage.TRANSCRIPT_RECEIVED,
+                        "candidateCount=${matches.size} locale=$activeLocale elapsedMs=${elapsedMs.toInt()}"
+                    )
+                    handleVerificationCandidates(
+                        matches = matches,
+                        scores = scores,
+                        elapsedMs = elapsedMs,
+                        speakerSimilarity = speakerSimilarity,
+                        preRollPcmBytes = preRollPcmBytes,
+                        allowOnlineFallback = allowOnlineFallback,
+                        localeOrder = localeOrder,
+                        localeIndex = localeIndex
+                    )
                 }
 
                 override fun onPartialResults(partialResults: Bundle?) {
@@ -1072,21 +1261,66 @@ class ZoniWakeWordEngine(
 
                 override fun onError(error: Int) {
                     mainHandler.removeCallbacks(timeoutRunnable)
+                    // Detect OEM devices where EXTRA_AUDIO_SOURCE pipe fails with ERROR_AUDIO / ERROR_CLIENT
+                    if (useAudioPipe &&
+                        (error == SpeechRecognizer.ERROR_AUDIO || error == SpeechRecognizer.ERROR_CLIENT)
+                    ) {
+                        audioSourcePipeUnsupported = true
+                        emitDiagnostic(
+                            WakeDiagnosticStage.RECONNECTING,
+                            "reason=audio_source_pipe_fallback code=$error"
+                        )
+                        destroyVerifierOnMain()
+                        isVerifyingPhrase = false
+                        if (isRunning && !isPausedForConversation) {
+                            scope.launch {
+                                delay(120L)
+                                if (isRunning && !isPausedForConversation) startAcousticGateLoop()
+                            }
+                        }
+                        return
+                    }
+
                     // If offline language pack is missing (API 31+ ERROR_LANGUAGE_NOT_SUPPORTED=12 or UNAVAILABLE=13),
                     // honestly switch to system SpeechRecognizer fallback once instead of silently failing forever.
                     val isOfflinePackMissing = error == 12 || error == 13 || error == SpeechRecognizer.ERROR_SERVER
                     if (useOfflinePreference && isOfflinePackMissing && !offlineLanguagePackUnavailable) {
-                        Log.w(TAG, "Offline speech pack unavailable (code=$error); switching honestly to system SpeechRecognizer fallback.")
+                        Log.w(TAG, "Offline speech pack unavailable (code=$error, locale=$activeLocale); switching to system SpeechRecognizer fallback.")
+                        emitDiagnostic(
+                            WakeDiagnosticStage.RECONNECTING,
+                            "reason=offline_pack_unavailable code=$error locale=$activeLocale"
+                        )
                         offlineLanguagePackUnavailable = true
                         destroyVerifierOnMain()
-                        if (preRollPcmBytes != null && isRunning && !isPausedForConversation) {
+                        if (preRollPcmBytes != null && !audioSourcePipeUnsupported && isRunning && !isPausedForConversation) {
                             triggerBoundedVerification(
                                 preRollPcmBytes = preRollPcmBytes,
                                 speakerSimilarity = speakerSimilarity,
-                                allowOnlineFallback = true
+                                allowOnlineFallback = true,
+                                localeOrder = localeOrder,
+                                localeIndex = localeIndex
                             )
                             return
                         }
+                    }
+
+                    // Bilingual alternate-locale pass on the same captured PCM buffer when primary locale had NO_MATCH
+                    if ((error == SpeechRecognizer.ERROR_NO_MATCH || error == 12 || error == 13) &&
+                        preRollPcmBytes != null &&
+                        !audioSourcePipeUnsupported &&
+                        localeIndex + 1 < localeOrder.size &&
+                        isRunning &&
+                        !isPausedForConversation
+                    ) {
+                        cancelVerifierSessionOnly()
+                        triggerBoundedVerification(
+                            preRollPcmBytes = preRollPcmBytes,
+                            speakerSimilarity = speakerSimilarity,
+                            allowOnlineFallback = allowOnlineFallback,
+                            localeOrder = localeOrder,
+                            localeIndex = localeIndex + 1
+                        )
+                        return
                     }
 
                     val fatalRecognizerError = error == SpeechRecognizer.ERROR_CLIENT ||
@@ -1097,6 +1331,10 @@ class ZoniWakeWordEngine(
                     } else {
                         cancelVerifierSessionOnly()
                     }
+                    emitDiagnostic(
+                        WakeDiagnosticStage.WAKE_WORD_REJECTED,
+                        "reason=recognizer_error_$error locale=$activeLocale"
+                    )
                     isVerifyingPhrase = false
                     if (isRunning && !isPausedForConversation) {
                         scope.launch {
@@ -1115,17 +1353,13 @@ class ZoniWakeWordEngine(
                 putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, useOfflinePreference)
                 putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
                 putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 5)
-                // Bilingual Bengali + English recognition hint so both "জোনি"/"জনি" and "Zoni" match
-                putExtra(RecognizerIntent.EXTRA_LANGUAGE, "bn-BD")
-                putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, "bn-BD")
+                putExtra(RecognizerIntent.EXTRA_LANGUAGE, activeLocale)
+                putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, activeLocale)
                 putExtra(RecognizerIntent.EXTRA_ONLY_RETURN_LANGUAGE_PREFERENCE, false)
                 putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 500L)
                 putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 420L)
 
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
-                    preRollPcmBytes != null &&
-                    preRollPcmBytes.isNotEmpty()
-                ) {
+                if (useAudioPipe && preRollPcmBytes != null) {
                     try {
                         val pipe = ParcelFileDescriptor.createPipe()
                         activeAudioPipeRead = pipe[0]
@@ -1136,6 +1370,7 @@ class ZoniWakeWordEngine(
                         putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE_SAMPLING_RATE, SAMPLE_RATE)
                     } catch (pipeErr: Exception) {
                         Log.w(TAG, "EXTRA_AUDIO_SOURCE pipe unavailable, falling back to live mic verify: ${pipeErr.message}")
+                        audioSourcePipeUnsupported = true
                         closeActiveAudioPipe()
                     }
                 }
@@ -1160,6 +1395,7 @@ class ZoniWakeWordEngine(
                 try { writePipeEnd?.close() } catch (_: Exception) {}
                 mainHandler.removeCallbacks(timeoutRunnable)
                 Log.w(TAG, "Verifier startListening failed: ${e.message}")
+                emitDiagnostic(WakeDiagnosticStage.ERROR, "reason=verifier_start_failed", isError = true)
                 destroyVerifierOnMain()
                 isVerifyingPhrase = false
                 if (isRunning && !isPausedForConversation) {
@@ -1176,9 +1412,14 @@ class ZoniWakeWordEngine(
         matches: List<String>,
         scores: FloatArray?,
         elapsedMs: Double,
-        speakerSimilarity: Float
+        speakerSimilarity: Float,
+        preRollPcmBytes: ByteArray?,
+        allowOnlineFallback: Boolean,
+        localeOrder: List<String>,
+        localeIndex: Int
     ) {
         var matchedResult: WakeWordMatchResult? = null
+        var firstRejectReason = "no_match"
         matches.forEachIndexed { idx, transcript ->
             val conf = scores?.getOrNull(idx)?.takeIf { it > 0f } ?: 0.85f
             val eval = WakeWordMatcher.evaluateCandidate(
@@ -1189,6 +1430,8 @@ class ZoniWakeWordEngine(
             )
             if (eval.matched && (matchedResult == null || eval.confidence > matchedResult!!.confidence)) {
                 matchedResult = eval
+            } else if (!eval.matched && firstRejectReason == "no_match" && eval.rejectedReason.isNotBlank()) {
+                firstRejectReason = eval.rejectedReason
             }
         }
 
@@ -1197,6 +1440,27 @@ class ZoniWakeWordEngine(
             handleMatchedWakeWord(winner, elapsedMs, speakerSimilarity)
         } else {
             cancelVerifierSessionOnly()
+            // Retry alternate language (e.g. bn-BD after en-US) once on the same captured PCM buffer
+            if (preRollPcmBytes != null &&
+                !audioSourcePipeUnsupported &&
+                localeIndex + 1 < localeOrder.size &&
+                isRunning &&
+                !isPausedForConversation
+            ) {
+                triggerBoundedVerification(
+                    preRollPcmBytes = preRollPcmBytes,
+                    speakerSimilarity = speakerSimilarity,
+                    allowOnlineFallback = allowOnlineFallback,
+                    localeOrder = localeOrder,
+                    localeIndex = localeIndex + 1
+                )
+                return
+            }
+
+            emitDiagnostic(
+                WakeDiagnosticStage.WAKE_WORD_REJECTED,
+                "reason=$firstRejectReason candidateCount=${matches.size}"
+            )
             isVerifyingPhrase = false
             if (isRunning && !isPausedForConversation) {
                 scope.launch {
@@ -1219,6 +1483,11 @@ class ZoniWakeWordEngine(
         _isListening.value = false
         destroyVerifierOnMain()
 
+        emitDiagnostic(
+            WakeDiagnosticStage.WAKE_WORD_MATCHED,
+            "alias=${match.matchedAliasId.ifBlank { "custom" }} conf=${String.format(java.util.Locale.US, "%.2f", match.confidence)} mode=$currentRecognitionMode latencyMs=${verificationLatencyMs.toInt()}"
+        )
+
         val event = WakeWordDetectionEvent(
             wakePhrase = config.wakePhrase,
             matchedVariant = match.matchedVariant,
@@ -1227,11 +1496,12 @@ class ZoniWakeWordEngine(
             detectedAtMs = now,
             verificationLatencyMs = verificationLatencyMs,
             recognitionMode = currentRecognitionMode,
-            speakerSimilarity = speakerSimilarity
+            speakerSimilarity = speakerSimilarity,
+            matchedAliasId = match.matchedAliasId
         )
-        Log.i(
-            TAG,
-            "Wake word detected: phrase=${event.wakePhrase} variant=${event.matchedVariant} conf=${event.confidence} mode=${event.recognitionMode} latencyMs=${event.verificationLatencyMs}"
+        emitDiagnostic(
+            WakeDiagnosticStage.WAKE_EVENT_EMITTED,
+            "alias=${event.matchedAliasId.ifBlank { "custom" }} hasCommand=${event.remainingCommand.isNotBlank()}"
         )
         onDetectedCallback?.invoke(event)
     }

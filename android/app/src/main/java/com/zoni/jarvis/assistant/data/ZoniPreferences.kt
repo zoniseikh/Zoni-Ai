@@ -28,7 +28,8 @@ data class ZoniUserSettings(
     val floatingOrbEnabled: Boolean = false,
     val wakeWordEnabled: Boolean = true,
     val backgroundListeningEnabled: Boolean = true,
-    val wakePhrase: String = "Zoni"
+    val wakePhrase: String = com.zoni.jarvis.assistant.wakeword.WakeWordConfig.DEFAULT_WAKE_PHRASE,
+    val enabledWakeAliases: Set<String> = com.zoni.jarvis.assistant.wakeword.WakeWordAliasIds.ALL_DEFAULT_SET
 )
 
 class ZoniPreferences(private val context: Context) {
@@ -69,7 +70,8 @@ class ZoniPreferences(private val context: Context) {
             floatingOrbEnabled = prefs[Keys.FLOATING_ORB] ?: false,
             wakeWordEnabled = prefs[Keys.WAKE_WORD_ENABLED] ?: isWakeWordEnabledSync(),
             backgroundListeningEnabled = prefs[Keys.BACKGROUND_LISTENING_ENABLED] ?: isBackgroundListeningEnabledSync(),
-            wakePhrase = prefs[Keys.WAKE_PHRASE]?.takeIf { it.isNotBlank() } ?: getWakePhraseSync()
+            wakePhrase = prefs[Keys.WAKE_PHRASE]?.takeIf { it.isNotBlank() } ?: getWakePhraseSync(),
+            enabledWakeAliases = getEnabledWakeAliasesSync()
         )
     }
 
@@ -126,7 +128,7 @@ class ZoniPreferences(private val context: Context) {
     }
 
     suspend fun setWakePhrase(phrase: String) {
-        val clean = phrase.trim().ifBlank { "Zoni" }
+        val clean = phrase.trim().ifBlank { com.zoni.jarvis.assistant.wakeword.WakeWordConfig.DEFAULT_WAKE_PHRASE }
         setWakePhraseSync(clean)
         context.zoniDataStore.edit { it[Keys.WAKE_PHRASE] = clean }
     }
@@ -134,21 +136,43 @@ class ZoniPreferences(private val context: Context) {
     fun isWakeWordEnabledSync(): Boolean = syncPrefs.getBoolean(SYNC_WAKE_WORD_ENABLED, true)
 
     fun setWakeWordEnabledSync(enabled: Boolean) {
-        syncPrefs.edit().putBoolean(SYNC_WAKE_WORD_ENABLED, enabled).apply()
+        syncPrefs.edit().putBoolean(SYNC_WAKE_WORD_ENABLED, enabled).commit()
     }
 
     fun isBackgroundListeningEnabledSync(): Boolean = syncPrefs.getBoolean(SYNC_BG_LISTENING_ENABLED, true)
 
     fun setBackgroundListeningEnabledSync(enabled: Boolean) {
-        syncPrefs.edit().putBoolean(SYNC_BG_LISTENING_ENABLED, enabled).apply()
+        syncPrefs.edit().putBoolean(SYNC_BG_LISTENING_ENABLED, enabled).commit()
     }
 
-    fun getWakePhraseSync(): String =
-        syncPrefs.getString(SYNC_WAKE_PHRASE, "Zoni")?.trim()?.ifBlank { "Zoni" } ?: "Zoni"
+    fun getWakePhraseSync(): String {
+        val defaultPhrase = com.zoni.jarvis.assistant.wakeword.WakeWordConfig.DEFAULT_WAKE_PHRASE
+        return syncPrefs.getString(SYNC_WAKE_PHRASE, defaultPhrase)
+            ?.trim()
+            ?.ifBlank { defaultPhrase }
+            ?: defaultPhrase
+    }
 
-    fun setWakePhraseSync(phrase: String) {
-        val clean = phrase.trim().ifBlank { "Zoni" }
-        syncPrefs.edit().putString(SYNC_WAKE_PHRASE, clean).apply()
+    fun setWakePhraseSync(phrase: String): Boolean {
+        val defaultPhrase = com.zoni.jarvis.assistant.wakeword.WakeWordConfig.DEFAULT_WAKE_PHRASE
+        val clean = phrase.trim().take(32).ifBlank { defaultPhrase }
+        return syncPrefs.edit().putString(SYNC_WAKE_PHRASE, clean).commit()
+    }
+
+    fun getEnabledWakeAliasesSync(): Set<String> {
+        val raw = syncPrefs.getString(SYNC_WAKE_ALIASES, null)
+            ?: return com.zoni.jarvis.assistant.wakeword.WakeWordAliasIds.ALL_DEFAULT_SET
+        if (raw.isBlank()) return emptySet()
+        val parsed = raw.split(",").map { it.trim() }.filter { it.isNotEmpty() }
+        return com.zoni.jarvis.assistant.wakeword.WakeWordAliasIds.sanitize(parsed)
+    }
+
+    fun setEnabledWakeAliasesSync(aliases: Collection<String>): Boolean {
+        val clean = com.zoni.jarvis.assistant.wakeword.WakeWordAliasIds.sanitize(aliases)
+        val csv = com.zoni.jarvis.assistant.wakeword.WakeWordAliasIds.ALL_DEFAULT_LIST
+            .filter { it in clean }
+            .joinToString(",")
+        return syncPrefs.edit().putString(SYNC_WAKE_ALIASES, csv).commit()
     }
 
     fun getUserSettingsSync(): ZoniUserSettings {
@@ -161,7 +185,8 @@ class ZoniPreferences(private val context: Context) {
             voiceMuted = syncPrefs.getBoolean(SYNC_VOICE_MUTED, false),
             wakeWordEnabled = isWakeWordEnabledSync(),
             backgroundListeningEnabled = isBackgroundListeningEnabledSync(),
-            wakePhrase = getWakePhraseSync()
+            wakePhrase = getWakePhraseSync(),
+            enabledWakeAliases = getEnabledWakeAliasesSync()
         )
     }
 
@@ -249,6 +274,7 @@ class ZoniPreferences(private val context: Context) {
         private const val SYNC_WAKE_WORD_ENABLED = "zoni_sync_wake_word_enabled"
         private const val SYNC_BG_LISTENING_ENABLED = "zoni_sync_bg_listening_enabled"
         private const val SYNC_WAKE_PHRASE = "zoni_sync_wake_phrase"
+        private const val SYNC_WAKE_ALIASES = "zoni_sync_wake_aliases"
         private const val SYNC_AFFECTION_NAME = "zoni_sync_affection_name"
         private const val SYNC_ACTIVE_LANGUAGE = "zoni_sync_active_language"
         private const val SYNC_ACTIVE_MODE = "zoni_sync_active_mode"
