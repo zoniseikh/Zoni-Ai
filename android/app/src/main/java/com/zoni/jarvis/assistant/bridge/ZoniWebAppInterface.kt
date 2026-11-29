@@ -134,7 +134,7 @@ class ZoniWebAppInterface(
     fun setWakeAliasesJson(aliasesJson: String): String {
         return try {
             val arr = JSONArray(aliasesJson)
-            val parsed = buildSet {
+            val parsed: Set<String> = buildSet<String> {
                 for (i in 0 until arr.length()) {
                     val v = arr.optString(i, "").trim()
                     if (v.isNotEmpty()) add(v)
@@ -160,9 +160,9 @@ class ZoniWebAppInterface(
         return try {
             val obj = JSONObject(configJson)
             val phrase = obj.optString("wakePhrase", "").trim().takeIf { it.isNotEmpty() }
-            val aliases = if (obj.has("enabledAliases")) {
+            val aliases: Set<String>? = if (obj.has("enabledAliases")) {
                 val arr = obj.optJSONArray("enabledAliases")
-                buildSet {
+                buildSet<String> {
                     if (arr != null) {
                         for (i in 0 until arr.length()) {
                             val v = arr.optString(i, "").trim()
