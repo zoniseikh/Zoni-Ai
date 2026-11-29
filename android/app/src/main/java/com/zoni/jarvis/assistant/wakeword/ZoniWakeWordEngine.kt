@@ -1465,7 +1465,7 @@ class ZoniWakeWordEngine(
                 putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 500L)
                 putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 420L)
 
-                if (useAudioPipe && preRollPcmBytes != null) {
+                if (useAudioPipe) {
                     try {
                         val pipe = ParcelFileDescriptor.createPipe()
                         activeAudioPipeRead = pipe[0]

@@ -793,8 +793,9 @@ class CommandDispatcher {
         if (enRemind != null) {
             val rest = enRemind.groupValues[1].trim()
             val timeMatch = Regex("\\b(at\\s+\\d{1,2}(?::\\d{2})?\\s*(?:am|pm)?|tomorrow(?:\\s+at\\s+\\d{1,2}(?::\\d{2})?\\s*(?:am|pm)?)?|in\\s+\\d+\\s*(?:minutes?|mins?|hours?|hrs?))\\b", RegexOption.IGNORE_CASE).find(rest)
-            val timeLabel = timeMatch?.value?.trim().orEmpty()
-            val note = if (timeLabel.isNotEmpty()) rest.replace(timeLabel, "").trim().trimEnd(',', '-') else rest
+            val rawTime = timeMatch?.value?.trim().orEmpty()
+            val timeLabel = rawTime.replace(Regex("^at\\s+", RegexOption.IGNORE_CASE), "").trim()
+            val note = if (rawTime.isNotEmpty()) rest.replace(rawTime, "").trim().trimEnd(',', '-') else rest
             return VoiceCommand.CreateReminder(note = note.trim(), timeLabel = timeLabel)
         }
 

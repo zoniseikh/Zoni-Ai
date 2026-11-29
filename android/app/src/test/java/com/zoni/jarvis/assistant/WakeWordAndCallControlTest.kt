@@ -312,10 +312,14 @@ class WakeWordAndCallControlTest {
         assertTrue(genericOpen is VoiceCommand.OpenApp)
         assertEquals("", (genericOpen as VoiceCommand.OpenApp).appQuery)
 
-        // Specific app still resolves properly
+        // Specific app still resolves properly (raw Bengali query resolved later by AppNameResolver)
         val ytOpen = dispatcher.parseCommand("ইউটিউব খোলো")
         assertTrue(ytOpen is VoiceCommand.OpenApp)
-        assertEquals("youtube", (ytOpen as VoiceCommand.OpenApp).appQuery.lowercase())
+        assertEquals("ইউটিউব", (ytOpen as VoiceCommand.OpenApp).appQuery)
+
+        val enYtOpen = dispatcher.parseCommand("Open YouTube")
+        assertTrue(enYtOpen is VoiceCommand.OpenApp)
+        assertEquals("youtube", (enYtOpen as VoiceCommand.OpenApp).appQuery.lowercase())
 
         // Permission validation check for CREATE_REMINDER and disallowed action rejection
         val (remReq, remErr) = ActionProtocolValidator.validate("create_reminder", mapOf("note" to "Drink water"))
