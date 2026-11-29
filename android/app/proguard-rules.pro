@@ -30,10 +30,17 @@
 -keep class com.zoni.jarvis.assistant.screen.** { *; }
 
 # Keep Google Tink / AndroidX Security Crypto key managers safely under R8
--keep class com.google.crypto.tink.** { *; }
+# (Exclude unused KeysDownloader which references optional google-http-client & joda-time)
+-keep class !com.google.crypto.tink.util.KeysDownloader**,com.google.crypto.tink.** { *; }
 -dontwarn com.google.crypto.tink.shaded.protobuf.**
+-dontwarn com.google.crypto.tink.util.KeysDownloader**
+-dontwarn com.google.api.client.**
+-dontwarn org.joda.time.**
 -dontwarn javax.annotation.**
 -dontwarn com.google.errorprone.annotations.**
+-dontwarn com.google.j2objc.annotations.**
+-dontwarn org.codehaus.mojo.animal_sniffer.**
+-dontwarn org.checkerframework.**
 
 # OkHttp / Kotlin coroutines safety
 -dontwarn okhttp3.**
