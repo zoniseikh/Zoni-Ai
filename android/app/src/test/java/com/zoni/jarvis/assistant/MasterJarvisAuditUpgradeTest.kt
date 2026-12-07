@@ -140,7 +140,7 @@ class MasterJarvisAuditUpgradeTest {
         )
         assertNotNull(msgReq)
         assertEquals(null, msgErr)
-        assertEquals(AllowedActionType.WHATSAPP_DELETE_MESSAGE, msgReq!!.type)
+        assertEquals(AllowedActionType.WHATSAPP_DELETE_MESSAGE, msgReq!!.actionType)
         assertTrue(msgReq.requiresConfirmation)
 
         val (chatReq, chatErr) = ActionProtocolValidator.validate(
@@ -149,23 +149,24 @@ class MasterJarvisAuditUpgradeTest {
         )
         assertNotNull(chatReq)
         assertEquals(null, chatErr)
-        assertEquals(AllowedActionType.WHATSAPP_DELETE_CHAT, chatReq!!.type)
+        assertEquals(AllowedActionType.WHATSAPP_DELETE_CHAT, chatReq!!.actionType)
         assertTrue(chatReq.requiresConfirmation)
     }
 
     @Test
     fun commandDispatcherSeparatesSingleWhatsAppMessageDeleteFromWholeChatDelete() {
-        val singleMsg = CommandDispatcher.parse("Delete last message on WhatsApp for me")
+        val dispatcher = CommandDispatcher()
+        val singleMsg = dispatcher.parseCommand("Delete last message on WhatsApp for me")
         assertTrue(singleMsg is VoiceCommand.DeleteWhatsAppMessage)
 
-        val wholeChat = CommandDispatcher.parse("Delete Rahul WhatsApp chat")
+        val wholeChat = dispatcher.parseCommand("Delete Rahul WhatsApp chat")
         assertTrue(wholeChat is VoiceCommand.DeleteWhatsAppChat)
         assertEquals("Rahul", (wholeChat as VoiceCommand.DeleteWhatsAppChat).contactName)
 
-        val screenshot = CommandDispatcher.parse("Take a screenshot and save")
+        val screenshot = dispatcher.parseCommand("Take a screenshot and save")
         assertTrue(screenshot is VoiceCommand.TakeScreenshot)
 
-        val weather = CommandDispatcher.parse("What is tomorrow weather in Kolkata?")
+        val weather = dispatcher.parseCommand("What is tomorrow weather in Kolkata?")
         assertTrue(weather is VoiceCommand.GetWeather)
     }
 

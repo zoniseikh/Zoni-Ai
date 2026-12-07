@@ -159,7 +159,7 @@ object WeatherRepository {
                     else -> "Temperature in ${snapshot.locationName} is ${temp}°C (high ${maxT}°C, low ${minT}°C)."
                 }
             }
-            "umbrella" -> {
+            "umbrella", "rain" -> {
                 val rainy = rainPct >= 40 || snapshot.weatherCode in setOf(51, 53, 55, 61, 63, 65, 80, 81, 82, 95, 96, 99)
                 when {
                     isBn && rainy -> "হ্যাঁ, ছাতা নিয়ে বের হন। ${snapshot.locationName}-এ বৃষ্টির সম্ভাবনা ${rainPct}%।$alertText"
@@ -183,7 +183,7 @@ object WeatherRepository {
                     }
                 }
             }
-            "seven_days" -> {
+            "seven_days", "week" -> {
                 val days = snapshot.daily.take(7)
                 if (days.isEmpty()) {
                     if (isBn) "৭ দিনের আবহাওয়ার তথ্য পাওয়া যায়নি।" else "7-day forecast is unavailable."

@@ -753,8 +753,9 @@ class CommandDispatcher {
         if (mentionsChat) {
             val enContact = Regex("(?:delete|remove)\\s+(?:the\\s+|entire\\s+|whole\\s+|full\\s+)?(?:whatsapp\\s+)?(?:chat|conversation)\\s+(?:with|of)\\s+(.+?)[.,?!]*$", RegexOption.IGNORE_CASE)
                 .find(raw)?.groupValues?.get(1)?.trim()
-                ?: Regex("(?:delete|remove)\\s+(.+?)(?:'s|’s)\\s+(?:whatsapp\\s+)?(?:chat|conversation)[.,?!]*$", RegexOption.IGNORE_CASE)
+                ?: Regex("(?:delete|remove)\\s+(?:the\\s+|entire\\s+|whole\\s+|full\\s+)?(.+?)(?:'s|’s)?\\s+(?:whatsapp\\s+)?(?:chat|conversation)[.,?!]*$", RegexOption.IGNORE_CASE)
                     .find(raw)?.groupValues?.get(1)?.trim()
+                    ?.takeUnless { it.equals("whatsapp", ignoreCase = true) }
                 ?: ""
             val bnContact = Regex("^(?:(?:whatsapp|হোয়াটসঅ্যাপ)(?:-?এ|\\s*এ)\\s+)?(.+?)(?:এর|র|-এর)?\\s*(?:পুরো\\s*|সম্পূর্ণ\\s*)?(?:চ্যাট|chat)(?:টা|টি)?\\s*(?:ডিলিট|মুছে)", RegexOption.IGNORE_CASE)
                 .find(raw)?.groupValues?.get(1)?.trim()
@@ -762,7 +763,7 @@ class CommandDispatcher {
             val contact = com.zoni.jarvis.assistant.service.MultilingualNameMatcher.cleanPersonQuery(
                 enContact.ifBlank { bnContact }
             )
-            if (contact.isNotBlank()) {
+            if (contact.isNotBlank() && !contact.equals("whatsapp", ignoreCase = true)) {
                 return VoiceCommand.DeleteWhatsAppChat(contactName = contact)
             }
         }

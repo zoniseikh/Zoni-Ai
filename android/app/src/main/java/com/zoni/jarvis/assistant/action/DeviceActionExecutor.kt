@@ -886,35 +886,47 @@ class DeviceActionExecutor(private val context: Context) {
                 val lon = args["lon"]?.toDoubleOrNull()
                 val lang = (args["language"] ?: "bn-BD").trim()
                 val scope = (args["scope"] ?: "today").trim()
-                val report = com.zoni.jarvis.assistant.data.WeatherRepository.fetchLiveWeatherBlocking(
-                    city = city,
-                    lat = lat,
-                    lon = lon,
-                    languageCode = lang
-                )
-                if (!report.success) {
-                    return TypedActionResult(
-                        actionId = request.actionId,
-                        actionType = request.actionType.toolName,
-                        success = false,
-                        verified = true,
-                        status = "failed",
-                        message = report.error.ifBlank { "Could not fetch live weather data." },
-                        failureReason = "weather_fetch_failed"
+                when (
+                    val report = com.zoni.jarvis.assistant.data.WeatherRepository.fetchLiveWeatherBlocking(
+                        city = city.ifBlank { null },
+                        latitude = lat,
+                        longitude = lon,
+                        scope = scope,
+                        languageCode = lang
                     )
+                ) {
+                    is com.zoni.jarvis.assistant.data.WeatherFetchResult.Error -> {
+                        TypedActionResult(
+                            actionId = request.actionId,
+                            actionType = request.actionType.toolName,
+                            success = false,
+                            verified = true,
+                            status = "failed",
+                            message = report.message.ifBlank { "Could not fetch live weather data." },
+                            failureReason = report.errorCode.ifBlank { "weather_fetch_failed" }
+                        )
+                    }
+                    is com.zoni.jarvis.assistant.data.WeatherFetchResult.Success -> {
+                        val spoken = report.spokenSummary.ifBlank {
+                            com.zoni.jarvis.assistant.data.WeatherRepository.formatSpokenSummary(
+                                snapshot = report.snapshot,
+                                scope = scope,
+                                languageCode = lang
+                            )
+                        }
+                        TypedActionResult(
+                            actionId = request.actionId,
+                            actionType = request.actionType.toolName,
+                            success = true,
+                            verified = true,
+                            status = "executed",
+                            message = spoken,
+                            data = JSONObject(report.snapshot.toJson())
+                                .put("spokenSummary", spoken)
+                                .put("scope", scope)
+                        )
+                    }
                 }
-                val spoken = com.zoni.jarvis.assistant.data.WeatherRepository.formatSpokenSummary(report, scope, lang)
-                TypedActionResult(
-                    actionId = request.actionId,
-                    actionType = request.actionType.toolName,
-                    success = true,
-                    verified = true,
-                    status = "executed",
-                    message = spoken,
-                    data = JSONObject(report.toJson())
-                        .put("spokenSummary", spoken)
-                        .put("scope", scope)
-                )
             }
         }
     }
