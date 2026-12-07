@@ -40,4 +40,5 @@ export interface SystemVitals {
   activeLanguage: SupportedLanguage;
   voiceAutoPlay: boolean;
   voiceMuted: boolean;
+  strictAnswerMode?: boolean;
 }

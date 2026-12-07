@@ -30,6 +30,15 @@ sealed class VoiceCommand {
     data class CreateReminder(val note: String, val timeLabel: String = "") : VoiceCommand()
     data class ListUpcomingTasks(val rawText: String) : VoiceCommand()
     data class ScreenQuery(val question: String) : VoiceCommand()
+    data class TakeScreenshot(val saveToGallery: Boolean = false) : VoiceCommand()
+    data class GetWeather(val city: String = "", val scope: String = "today") : VoiceCommand()
+    data class DeleteWhatsAppMessage(
+        val messageQuery: String = "",
+        val selectLastMessage: Boolean = true,
+        val scope: String = "delete_for_me"
+    ) : VoiceCommand()
+    data class DeleteWhatsAppChat(val contactName: String) : VoiceCommand()
+    data class LookupContactNumber(val contactName: String) : VoiceCommand()
     data class SwitchLanguage(val languageCode: String, val label: String) : VoiceCommand()
     data class StopCommandMode(val rawText: String) : VoiceCommand()
     data class GeminiGeneralQuery(val rawQuery: String) : VoiceCommand()

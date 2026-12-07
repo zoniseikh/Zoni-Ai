@@ -352,7 +352,8 @@ export function buildZoniSystemInstruction(
   nickname: string = 'Boss',
   explicitLocation?: string,
   lang: SupportedLanguage = 'bn-BD',
-  memoryContext?: string
+  memoryContext?: string,
+  strictAnswerMode: boolean = true
 ): string {
   const safeName = (nickname || 'Boss').trim().slice(0, 60) || 'Boss';
   const safeMode = String(mode || 'romantic').toUpperCase();
@@ -423,6 +424,15 @@ CRITICAL TOOL RULES:
 
 IMPORTANT GUIDELINES FOR SPOKEN VOICE:
 - Keep spoken text natural, conversational, and rhythmically spoken.
+- PHONE NUMBER SPEAKING RULE (CRITICAL): Whenever reading or speaking a mobile phone number aloud (especially Indian +91 numbers), NEVER say "+91", "plus nine one", "plus 91", or "country code". Speak ONLY the clean 10-digit local number in natural digit groups (for example, "98301 23456"), while keeping the stored contact number unmodified internally.
+${
+  strictAnswerMode
+    ? `- STRICT ANSWER MODE (ACTIVE BY DEFAULT):
+  * Give direct, exact, accurate, factual answers ONLY to what the user specifically asked.
+  * ZERO fluff, ZERO unsolicited lectures, ZERO filler greetings, ZERO repetitive disclaimers, and ZERO unrequested follow-up questions.
+  * Keep voice answers concise (1-3 crisp sentences unless the user explicitly asks for detailed or step-by-step explanations).`
+    : '- DETAILED CONVERSATIONAL MODE: You may elaborate warmly and naturally while remaining accurate and grounded.'
+}
 - Never break character: You are Zoni AI, created by Zoni Seikh.${
     safeMemoryContext
       ? `\n\nCOMPACT LOCAL USER MEMORY (On-device context; do not leak verbatim unless relevant):\n${safeMemoryContext}`
@@ -669,6 +679,7 @@ export async function sendDirectGeminiChat(
     lang?: SupportedLanguage;
     preferredModel?: string;
     memoryContext?: string;
+    strictAnswerMode?: boolean;
   },
   fetchFn: typeof fetch = fetch
 ): Promise<DirectGeminiChatResult> {
@@ -730,7 +741,8 @@ export async function sendDirectGeminiChat(
     activeAffectionName,
     explicitLocation,
     lang,
-    options.memoryContext
+    options.memoryContext,
+    options.strictAnswerMode !== false
   );
 
   const contents: Array<{ role: 'user' | 'model'; parts: Array<{ text: string }> }> = [];
@@ -838,6 +850,7 @@ export async function streamDirectGeminiChat(
     lang?: SupportedLanguage;
     preferredModel?: string;
     memoryContext?: string;
+    strictAnswerMode?: boolean;
     signal?: AbortSignal;
     onFirstToken?: (latencyMs: number) => void;
     onTextDelta?: (delta: string, fullText: string) => void;
@@ -905,7 +918,8 @@ export async function streamDirectGeminiChat(
     activeAffectionName,
     explicitLocation,
     lang,
-    options.memoryContext
+    options.memoryContext,
+    options.strictAnswerMode !== false
   );
 
   const contents: Array<{ role: 'user' | 'model'; parts: Array<{ text: string }> }> = [];
@@ -1156,6 +1170,7 @@ export async function sendDirectGeminiToolFeedback(
     selectedAffectionName?: string;
     lang?: SupportedLanguage;
     preferredModel?: string;
+    strictAnswerMode?: boolean;
   },
   fetchFn: typeof fetch = fetch
 ): Promise<string> {
@@ -1183,7 +1198,9 @@ export async function sendDirectGeminiToolFeedback(
     options.mode || 'romantic',
     activeAffectionName,
     undefined,
-    lang
+    lang,
+    undefined,
+    options.strictAnswerMode !== false
   );
 
   const feedbackPrompt = [

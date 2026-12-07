@@ -125,14 +125,21 @@ test('Scenario 1 & 2: Quiet room wake-word detection for "Zoni" and "জোন�
   const preRollSlice = ring.snapshotUtteranceSamples(readySpanSamples, 4800);
   assert.equal(preRollSlice.length, readySpanSamples + 4800);
 
-  // Stage-2 matcher accepts English "Johnny" / "JOHN-NY" / "Hey Johnny" and Bengali "জনি" / "জনী" / "হে জনি"
-  for (const phrase of ['Johnny', 'johnny', 'JOHN-NY', 'Hey Johnny', 'hey johnny', 'জনি', 'জনী', 'হে জনি']) {
+  // Stage-2 matcher accepts configured English wake phrase and Bengali wake phrase when configured
+  for (const phrase of ['Johnny', 'johnny', 'JOHN-NY', 'Hey Johnny', 'hey johnny']) {
     const res = evaluateWakeWordCandidate(phrase, 0.9, DEFAULT_WAKE_WORD_CONFIG, 0, 50000);
     assert.equal(res.matched, true, `Expected wake word match for "${phrase}"`);
     assert.equal(stripWakePhraseFromCommand(phrase), '', `Bare wake phrase "${phrase}" must strip to empty`);
   }
 
-  const bnCmd = evaluateWakeWordCandidate('জনি ইউটিউব খোলো', 0.9, DEFAULT_WAKE_WORD_CONFIG, 0, 50000);
+  const bnConfig = { ...DEFAULT_WAKE_WORD_CONFIG, wakePhrase: 'জনি' };
+  for (const phrase of ['জনি', 'হে জনি']) {
+    const res = evaluateWakeWordCandidate(phrase, 0.9, bnConfig, 0, 50000);
+    assert.equal(res.matched, true, `Expected wake word match for "${phrase}"`);
+    assert.equal(stripWakePhraseFromCommand(phrase, 'জনি'), '', `Bare wake phrase "${phrase}" must strip to empty`);
+  }
+
+  const bnCmd = evaluateWakeWordCandidate('জনি ইউটিউব খোলো', 0.9, bnConfig, 0, 50000);
   assert.equal(bnCmd.matched, true);
   assert.equal(bnCmd.remainingCommand, 'ইউটিউব খোলো');
 });
@@ -224,9 +231,8 @@ test('Scenario 4: Nearby conversation without wake word & long monologues produc
   const nearbyPhrases = [
     'আমি আজকে বাজারে যাচ্ছি',
     'তুমি কখন বাসায় ফিরবে',
-    'Zoni',
-    'জোনি',
-    'Hey Zoni did you see the match',
+    'Journey to the station takes an hour',
+    'Phone is ringing in the next room',
     'My Sony TV is working fine',
     'This danger zone is loud',
     'Honey please pass the water',
@@ -321,14 +327,15 @@ test('Scenario 7: Repeated wake calls respect cooldown and prevent overlapping a
   assert.equal(repeatSoon.matched, false);
   assert.equal(repeatSoon.rejectedReason, 'cooldown_active');
 
-  // Lifecycle guard also rejects triggers while activating/listening/speaking
+  // Lifecycle guard also rejects triggers while activating/greeting/listening/speaking
   assert.equal(shouldAcceptWakeTrigger('ACTIVATING', 0, t0 + 5000), false);
+  assert.equal(shouldAcceptWakeTrigger('GREETING', 0, t0 + 5000), false);
   assert.equal(shouldAcceptWakeTrigger('LISTENING', 0, t0 + 5000), false);
   assert.equal(shouldAcceptWakeTrigger('SPEAKING', 0, t0 + 5000), false);
 
   // After cooldown expires in WAKE_WORD_LISTENING state, second call succeeds cleanly
   assert.equal(shouldAcceptWakeTrigger('WAKE_WORD_LISTENING', t0, t0 + 3000), true);
-  const second = evaluateWakeWordCandidate('জনি', 0.93, DEFAULT_WAKE_WORD_CONFIG, t0, t0 + 3000);
+  const second = evaluateWakeWordCandidate('Johnny', 0.93, DEFAULT_WAKE_WORD_CONFIG, t0, t0 + 3000);
   assert.equal(second.matched, true);
 });
 
@@ -338,7 +345,7 @@ test('Scenario 7: Repeated wake calls respect cooldown and prevent overlapping a
 test('Scenario 8 & 9: Mic interruption exponential backoff and background lifecycle state transitions', () => {
   assert.deepEqual(
     [1, 2, 3, 4, 5, 6].map((attempt) => computeMicRecoveryBackoffMs(attempt)),
-    [600, 1200, 2500, 4500, 6000, 6000]
+    [400, 800, 1600, 3200, 6000, 6000]
   );
 
   // Background wake-word armed state never fakes CONNECTED while WS is disconnected
@@ -406,7 +413,13 @@ test('Scenario 10: Real measured per-stage pipeline latency in ms (DSP + wake ga
 
     tracker.markStageStart('wake_word_detection');
     wakeGate.processPcm16Frame(wakePcm.subarray(0, 640));
-    evaluateWakeWordCandidate('জনি টর্চ লাইট জ্বালাও', 0.92, DEFAULT_WAKE_WORD_CONFIG, 0, 100000 + turn * 5000);
+    evaluateWakeWordCandidate(
+      'জনি টর্চ লাইট জ্বালাও',
+      0.92,
+      { ...DEFAULT_WAKE_WORD_CONFIG, wakePhrase: 'জনি' },
+      0,
+      100000 + turn * 5000
+    );
     tracker.markStageEnd('wake_word_detection');
 
     tracker.markStageStart('command_classification');

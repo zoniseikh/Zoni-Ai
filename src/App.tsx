@@ -8,10 +8,17 @@ import { ApkExportModal } from './components/ApkExportModal';
 import { PermissionsSetupModal } from './components/PermissionsSetupModal';
 import { ZoniSettingsModal, BackendHealthSnapshot } from './components/ZoniSettingsModal';
 import { SimCallingModal } from './components/SimCallingModal';
+import { ScreenshotModal } from './components/ScreenshotModal';
+import { WeatherModal } from './components/WeatherModal';
 import { ActionConfirmationCard, PendingActionDraftState } from './components/ActionConfirmationCard';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { AlertTriangle, PhoneIncoming, PhoneOff, RefreshCw, Settings2, X } from 'lucide-react';
 import { OfflineIndicator } from './components/PWAInstallButton';
+import {
+  formatWeatherVoiceReply,
+  parseWeatherVoiceQuery,
+  type LiveWeatherReport,
+} from './utils/weatherService';
 import {
   FastEndOfSpeechDetector,
   LiveAudioPlayer,
@@ -118,7 +125,6 @@ import {
   startNativeBackgroundWakeWord,
   stopNativeBackgroundWakeWord,
   setNativeWakePhrase,
-  setNativeWakeAliases,
   loadLocalWakePreferences,
   notifyNativeVoiceSessionState,
   pauseNativeWakeWordForVoice,
@@ -129,14 +135,14 @@ import {
   rejectNativeIncomingCall,
   endNativeActiveCall,
   requestNativeCallControlRole,
+  getNativeStrictAnswerMode,
+  setNativeStrictAnswerMode,
 } from './utils/androidBridge';
 import {
   DEFAULT_WAKE_WORD_CONFIG,
   deriveVoiceLifecycleState,
   isStopCommandModePhrase,
-  sanitizeWakeWordAliases,
   stripWakePhraseFromCommand,
-  type WakeWordAliasId,
   type WakeWordStatusSnapshot,
   type IncomingCallStatusSnapshot,
   type VoiceLifecycleState,
@@ -380,13 +386,6 @@ export default function App() {
     const nativePhrase = getNativeWakeWordStatus()?.wakePhrase?.trim();
     return nativePhrase || loadLocalWakePreferences().wakePhrase;
   });
-  const [enabledWakeAliases, setEnabledWakeAliases] = useState<WakeWordAliasId[]>(() => {
-    const nativeAliases = getNativeWakeWordStatus()?.enabledAliases;
-    if (nativeAliases && Array.isArray(nativeAliases)) {
-      return sanitizeWakeWordAliases(nativeAliases);
-    }
-    return loadLocalWakePreferences().enabledAliases;
-  });
   const [incomingCallStatus, setIncomingCallStatus] = useState<IncomingCallStatusSnapshot | null>(
     () => getNativeIncomingCallStatus()
   );
@@ -447,6 +446,36 @@ export default function App() {
   const [isCallingModalOpen, setIsCallingModalOpen] = useState(false);
   const [isPermissionsModalOpen, setIsPermissionsModalOpen] = useState(false);
   const [isSettingsModalOpen, setIsSettingsModalOpen] = useState(false);
+  const [isScreenshotModalOpen, setIsScreenshotModalOpen] = useState(false);
+  const [screenshotInitialBase64, setScreenshotInitialBase64] = useState<string | undefined>(undefined);
+  const [screenshotInitialText, setScreenshotInitialText] = useState<string | undefined>(undefined);
+  const [isWeatherModalOpen, setIsWeatherModalOpen] = useState(false);
+  const [latestWeatherReport, setLatestWeatherReport] = useState<LiveWeatherReport | null>(null);
+  const [strictAnswerMode, setStrictAnswerMode] = useState<boolean>(() => {
+    const nativeStrict = getNativeStrictAnswerMode();
+    if (nativeStrict !== null) return nativeStrict;
+    if (typeof window !== 'undefined') {
+      const saved = localStorage.getItem('zoni_strict_answer_mode');
+      if (saved !== null) return saved !== 'false';
+    }
+    return true;
+  });
+  const strictAnswerModeRef = useRef<boolean>(strictAnswerMode);
+  useEffect(() => {
+    strictAnswerModeRef.current = strictAnswerMode;
+  }, [strictAnswerMode]);
+
+  const handleToggleStrictAnswerMode = useCallback((enabled: boolean) => {
+    setStrictAnswerMode(enabled);
+    strictAnswerModeRef.current = enabled;
+    try {
+      localStorage.setItem('zoni_strict_answer_mode', String(enabled));
+    } catch {
+      // ignore storage quota errors
+    }
+    setNativeStrictAnswerMode(enabled);
+  }, []);
+
   const [pendingActionDraft, setPendingActionDraft] = useState<PendingActionDraftState | null>(null);
   const pendingActionDraftRef = useRef<PendingActionDraftState | null>(null);
   useEffect(() => {
@@ -517,6 +546,7 @@ export default function App() {
       activeLanguage: savedLang,
       voiceAutoPlay: true,
       voiceMuted: false,
+      strictAnswerMode: true,
     };
   });
 
@@ -529,12 +559,18 @@ export default function App() {
       activeLanguage,
       voiceAutoPlay,
       voiceMuted,
+      strictAnswerMode,
     }));
-  }, [selectedAffectionName, activeLanguage, voiceAutoPlay, voiceMuted]);
+  }, [selectedAffectionName, activeLanguage, voiceAutoPlay, voiceMuted, strictAnswerMode]);
 
   // Lock background page scroll and track Android IME visualViewport height while any modal is open
   const isAnyModalOpen =
-    isSettingsModalOpen || isPermissionsModalOpen || isApkModalOpen || isCallingModalOpen;
+    isSettingsModalOpen ||
+    isPermissionsModalOpen ||
+    isApkModalOpen ||
+    isCallingModalOpen ||
+    isScreenshotModalOpen ||
+    isWeatherModalOpen;
 
   useEffect(() => {
     if (typeof window === 'undefined' || !isAnyModalOpen) return;
@@ -1990,6 +2026,86 @@ export default function App() {
                 : 'Cancelled the current task and any pending draft.',
           };
         }
+        case 'get_weather': {
+          const cityArg = String(req.arguments.city || req.arguments.location || '').trim();
+          const rawScope = String(req.arguments.scope || 'today').trim().toLowerCase();
+          const scopeArg: 'today' | 'tomorrow' | 'seven_days' | 'temperature' | 'umbrella' =
+            rawScope === 'week' || rawScope === 'seven_days'
+              ? 'seven_days'
+              : rawScope === 'rain' || rawScope === 'umbrella'
+              ? 'umbrella'
+              : rawScope === 'tomorrow'
+              ? 'tomorrow'
+              : rawScope === 'temperature'
+              ? 'temperature'
+              : 'today';
+          try {
+            const params = new URLSearchParams();
+            if (cityArg) params.set('city', cityArg);
+            params.set('lang', lang);
+            const res = await fetch(buildServerApiUrl(`/api/weather?${params.toString()}`));
+            const data = await res.json().catch(() => null);
+            if (res.ok && data?.report) {
+              const report = data.report as LiveWeatherReport;
+              setLatestWeatherReport(report);
+              const spokenSummary = formatWeatherVoiceReply(report, scopeArg, lang);
+              return {
+                actionId: req.actionId,
+                actionType: 'get_weather',
+                success: true,
+                verified: true,
+                status: 'executed',
+                message: spokenSummary,
+                data: { location: report.locationName, temperatureC: report.current.temperatureC },
+              };
+            }
+          } catch {
+            // fall through to honest failure below
+          }
+          return {
+            actionId: req.actionId,
+            actionType: 'get_weather',
+            success: false,
+            verified: true,
+            status: 'weather_unavailable',
+            message:
+              lang === 'bn-BD'
+                ? 'এই মুহূর্তে লাইভ আবহাওয়া তথ্য আনা যায়নি। Weather বাটনে ট্যাপ করে আবার চেষ্টা করুন।'
+                : 'Live weather data could not be fetched right now. Tap Weather to retry.',
+          };
+        }
+        case 'capture_screenshot':
+        case 'analyze_screen': {
+          const snap = captureNativeScreenSnapshot();
+          if (snap?.imageBase64) setScreenshotInitialBase64(snap.imageBase64);
+          if (snap?.visibleText) setScreenshotInitialText(snap.visibleText);
+          setIsScreenshotModalOpen(true);
+          return {
+            actionId: req.actionId,
+            actionType: req.actionType,
+            success: true,
+            verified: true,
+            status: 'opened_screenshot_modal',
+            message:
+              lang === 'bn-BD'
+                ? 'স্ক্রিনশট ও ভিশন বিশ্লেষণ প্যানেল খোলা হয়েছে।'
+                : 'Opened the Screenshot & Vision Analysis panel.',
+          };
+        }
+        case 'whatsapp_delete_message':
+        case 'whatsapp_delete_chat': {
+          return {
+            actionId: req.actionId,
+            actionType: req.actionType,
+            success: false,
+            verified: true,
+            status: 'native_android_required',
+            message:
+              lang === 'bn-BD'
+                ? 'WhatsApp মেসেজ বা চ্যাট ডিলিট করার জন্য Android APK, Accessibility Service এবং আপনার স্পষ্ট নিশ্চিতকরণ প্রয়োজন।'
+                : 'Deleting a WhatsApp message or conversation requires the installed Android APK, Accessibility Service, and your explicit confirmation.',
+          };
+        }
         default:
           return {
             actionId: req.actionId,
@@ -2154,6 +2270,7 @@ export default function App() {
             lang: activeLanguageRef.current,
             preferredModel: preferredChatModelRef.current,
             memoryContext: compactMemory || undefined,
+            strictAnswerMode: strictAnswerModeRef.current,
             signal: streamAbort.signal,
             onFirstToken: (latencyMs) => {
               voiceLatencyTrackerRef.current.recordStageDurationMs('gemini_first_token', latencyMs);
@@ -2207,6 +2324,7 @@ export default function App() {
               selectedAffectionName: selectedAffectionNameRef.current,
               nickname: selectedAffectionNameRef.current,
               lang: activeLanguageRef.current,
+              strictAnswerMode: strictAnswerModeRef.current,
             }),
           });
           const rawText = await res.text();
@@ -2284,6 +2402,7 @@ export default function App() {
                   selectedAffectionName: selectedAffectionNameRef.current,
                   lang: activeLanguageRef.current,
                   preferredModel: preferredChatModelRef.current,
+                  strictAnswerMode: strictAnswerModeRef.current,
                 });
                 if (fbReply && fbReply.trim()) {
                   finalReply = fbReply.trim();
@@ -2301,6 +2420,7 @@ export default function App() {
                     selectedAffectionName: selectedAffectionNameRef.current,
                     nickname: selectedAffectionNameRef.current,
                     lang: activeLanguageRef.current,
+                    strictAnswerMode: strictAnswerModeRef.current,
                   }),
                 });
                 const fbData = await fbRes.json().catch(() => ({}));
@@ -2511,6 +2631,7 @@ export default function App() {
               voice: selectedVoiceRef.current,
               lang: activeLanguageRef.current,
               handle: resumptionHandleRef.current,
+              strictAnswer: strictAnswerModeRef.current,
             });
 
       const directModelUsed =
@@ -2950,7 +3071,9 @@ export default function App() {
                 activeModeRef.current,
                 selectedAffectionNameRef.current,
                 undefined,
-                activeLanguageRef.current
+                activeLanguageRef.current,
+                undefined,
+                strictAnswerModeRef.current
               );
               const systemInstruction = `${baseInstruction}\n\n[Active Gemini Voice Modulation Profile: ${activeModulation.name} — ${activeModulation.speechStylePrompt}]`;
               const setupPayload = buildDirectLiveSetupMessage({
@@ -4389,6 +4512,93 @@ export default function App() {
         return;
       }
 
+      // 1b. Live Weather Voice / Text Command (Real-Time Open-Meteo API — Zero Fake Data)
+      const parsedWeather = parseWeatherVoiceQuery(cleanText);
+      if (parsedWeather.isWeatherQuery) {
+        setMessages((prev) => [
+          ...prev,
+          { id: clientMsgId, role: 'user', text: cleanText, timestamp: new Date(), lang: activeLanguage },
+        ]);
+        setAssistantState('thinking');
+        try {
+          const params = new URLSearchParams();
+          if (parsedWeather.city) {
+            params.set('city', parsedWeather.city);
+          } else {
+            const savedCity = localStorage.getItem('zoni_weather_last_city');
+            if (savedCity) params.set('city', savedCity);
+          }
+          params.set('lang', activeLanguage);
+          const res = await fetch(buildServerApiUrl(`/api/weather?${params.toString()}`));
+          const data = await res.json().catch(() => null);
+          if (res.ok && data?.report) {
+            const weatherReport = data.report as LiveWeatherReport;
+            setLatestWeatherReport(weatherReport);
+            try {
+              localStorage.setItem('zoni_weather_last_city', weatherReport.locationName);
+            } catch {
+              // ignore storage errors
+            }
+            const spokenReply = formatWeatherVoiceReply(weatherReport, parsedWeather.scope, activeLanguage);
+            setMessages((prev) => [
+              ...prev,
+              {
+                id: `${clientMsgId}-weather`,
+                role: 'assistant',
+                text: spokenReply,
+                timestamp: new Date(),
+                lang: activeLanguage,
+              },
+            ]);
+            setLatestTranscript(spokenReply);
+            setAssistantState('idle');
+            speakShortLocalConfirmation(spokenReply);
+            return;
+          }
+        } catch {
+          // fall through to honest failure notice
+        }
+        const failReply =
+          activeLanguage === 'bn-BD'
+            ? 'এই মুহূর্তে লাইভ আবহাওয়া তথ্য লোড করা যায়নি। উপরের Weather বাটনে ট্যাপ করে শহর নির্বাচন করুন।'
+            : activeLanguage === 'hi-IN'
+            ? 'अभी लाइव मौसम डेटा लोड नहीं हो सका। ऊपर Weather बटन पर टैप करके शहर चुनें।'
+            : 'Live weather data could not be loaded right now. Tap the Weather button above to retry.';
+        setMessages((prev) => [
+          ...prev,
+          { id: `${clientMsgId}-weather-err`, role: 'assistant', text: failReply, timestamp: new Date(), lang: activeLanguage },
+        ]);
+        setLatestTranscript(failReply);
+        setAssistantState('idle');
+        return;
+      }
+
+      // 1c. Screenshot Capture & Vision Panel Request
+      if (
+        /(?:take\s+(?:a\s+)?screenshot|capture\s+(?:the\s+)?screen|open\s+screenshot|স্ক্রিনশট\s*(?:নাও|তুলো|করো|খোলো)|स्क्रीनशॉट\s*(?:लो|लेना|खोलो))/i.test(
+          cleanText
+        )
+      ) {
+        const snap = captureNativeScreenSnapshot();
+        if (snap?.imageBase64) setScreenshotInitialBase64(snap.imageBase64);
+        if (snap?.visibleText) setScreenshotInitialText(snap.visibleText);
+        setIsScreenshotModalOpen(true);
+        const ack =
+          activeLanguage === 'bn-BD'
+            ? 'স্ক্রিনশট ও ভিশন বিশ্লেষণ প্যানেল খোলা হয়েছে।'
+            : activeLanguage === 'hi-IN'
+            ? 'स्क्रीनशॉट और विज़न विश्लेषण पैनल खोल दिया गया है।'
+            : 'Opened the Screenshot & Vision Analysis panel.';
+        setMessages((prev) => [
+          ...prev,
+          { id: clientMsgId, role: 'user', text: cleanText, timestamp: new Date(), lang: activeLanguage },
+          { id: `${clientMsgId}-shot`, role: 'assistant', text: ack, timestamp: new Date(), lang: activeLanguage },
+        ]);
+        setLatestTranscript(ack);
+        setAssistantState('idle');
+        return;
+      }
+
       // 2. Consequential-action authorization guard + Local-first structured task orchestration
       const consequentialBlock = requiresExplicitConsequentialAuthorization(cleanText);
       if (consequentialBlock) {
@@ -4871,8 +5081,16 @@ export default function App() {
       modeId: vitals.activeMode,
       voiceId: vitals.selectedVoice,
       voiceMuted,
+      strictAnswerMode,
     });
-  }, [selectedAffectionName, activeLanguage, vitals.activeMode, vitals.selectedVoice, voiceMuted]);
+  }, [
+    selectedAffectionName,
+    activeLanguage,
+    vitals.activeMode,
+    vitals.selectedVoice,
+    voiceMuted,
+    strictAnswerMode,
+  ]);
 
   const wasForegroundLiveActiveRef = useRef<boolean>(false);
 
@@ -4899,9 +5117,6 @@ export default function App() {
       setWakeWordStatus(snap);
       if (snap.wakePhrase && snap.wakePhrase.trim()) {
         setSavedWakePhrase(snap.wakePhrase.trim());
-      }
-      if (Array.isArray(snap.enabledAliases)) {
-        setEnabledWakeAliases(sanitizeWakeWordAliases(snap.enabledAliases));
       }
     };
 
@@ -4966,8 +5181,8 @@ export default function App() {
       }
       lastHandledWakeEventRef.current = { detectedAtMs: eventTs, handledAtMs: nowMs };
 
-      // Background Voice Assistant mode: ZoniForegroundService handles voice-only greeting
-      // ("হ্যাঁ বলো") and Continuous Command Mode natively without opening UI or mic here.
+      // Background Voice Assistant mode: ZoniForegroundService handles Continuous Command Mode
+      // natively without opening UI or mic here.
       if (detail.handledInBackgroundService) {
         const fresh = getNativeWakeWordStatus();
         if (fresh) setWakeWordStatus(fresh);
@@ -4982,8 +5197,7 @@ export default function App() {
         DEFAULT_WAKE_WORD_CONFIG.wakePhrase;
       const cleanedRemainder = stripWakePhraseFromCommand(
         detail.remainingCommand || '',
-        phrase,
-        enabledWakeAliases
+        phrase
       );
 
       if (cleanedRemainder) {
@@ -5013,7 +5227,7 @@ export default function App() {
       window.removeEventListener('zoni:voice-state-changed', onVoiceStateChanged);
       window.removeEventListener('zoni:wake-word-detected', onWakeWordDetected);
     };
-  }, [startVoiceCapture, wakeWordStatus?.wakePhrase, savedWakePhrase, enabledWakeAliases]);
+  }, [startVoiceCapture, wakeWordStatus?.wakePhrase, savedWakePhrase]);
 
   const handleStartBackgroundWakeWord = useCallback(() => {
     const result = startNativeBackgroundWakeWord();
@@ -5021,16 +5235,12 @@ export default function App() {
     if (fresh) {
       setWakeWordStatus(fresh);
       if (fresh.wakePhrase) setSavedWakePhrase(fresh.wakePhrase);
-      if (Array.isArray(fresh.enabledAliases)) {
-        setEnabledWakeAliases(sanitizeWakeWordAliases(fresh.enabledAliases));
-      }
     } else {
       setWakeWordStatus((prev) => ({
         wakeWordEnabled: false,
         backgroundServiceRunning: false,
         listening: false,
         wakePhrase: prev?.wakePhrase || savedWakePhrase || DEFAULT_WAKE_WORD_CONFIG.wakePhrase,
-        enabledAliases: enabledWakeAliases,
         voiceState: 'IDLE',
         diagnosticStage: 'IDLE',
         commandMicrophoneReady: false,
@@ -5048,7 +5258,7 @@ export default function App() {
     if (!result.success && result.message) {
       setLatestTranscript(result.message);
     }
-  }, [enabledWakeAliases, savedWakePhrase]);
+  }, [savedWakePhrase]);
 
   const handleStopBackgroundWakeWord = useCallback(() => {
     stopNativeBackgroundWakeWord();
@@ -5074,50 +5284,23 @@ export default function App() {
     }
   }, []);
 
-  const handleUpdateWakePhrase = useCallback(
-    (phrase: string) => {
-      const cleaned = phrase.trim().slice(0, 32) || DEFAULT_WAKE_WORD_CONFIG.wakePhrase;
-      setSavedWakePhrase(cleaned);
-      setNativeWakePhrase(cleaned);
-      const fresh = getNativeWakeWordStatus();
-      if (fresh) {
-        setWakeWordStatus(fresh);
-      } else {
-        setWakeWordStatus((prev) =>
-          prev
-            ? {
-                ...prev,
-                wakePhrase: cleaned,
-                enabledAliases: enabledWakeAliases,
-              }
-            : null
-        );
-      }
-    },
-    [enabledWakeAliases]
-  );
-
-  const handleToggleWakeAlias = useCallback((aliasId: WakeWordAliasId) => {
-    setEnabledWakeAliases((prev) => {
-      const exists = prev.includes(aliasId);
-      const next = exists ? prev.filter((id) => id !== aliasId) : [...prev, aliasId];
-      const sanitized = sanitizeWakeWordAliases(next);
-      setNativeWakeAliases(sanitized);
-      const fresh = getNativeWakeWordStatus();
-      if (fresh) {
-        setWakeWordStatus(fresh);
-      } else {
-        setWakeWordStatus((prevStatus) =>
-          prevStatus
-            ? {
-                ...prevStatus,
-                enabledAliases: sanitized,
-              }
-            : null
-        );
-      }
-      return sanitized;
-    });
+  const handleUpdateWakePhrase = useCallback((phrase: string) => {
+    const cleaned = phrase.trim().slice(0, 32) || DEFAULT_WAKE_WORD_CONFIG.wakePhrase;
+    setSavedWakePhrase(cleaned);
+    setNativeWakePhrase(cleaned);
+    const fresh = getNativeWakeWordStatus();
+    if (fresh) {
+      setWakeWordStatus(fresh);
+    } else {
+      setWakeWordStatus((prev) =>
+        prev
+          ? {
+              ...prev,
+              wakePhrase: cleaned,
+            }
+          : null
+      );
+    }
   }, []);
 
   const handleRefreshCallStatus = useCallback(() => {
@@ -5179,6 +5362,8 @@ export default function App() {
         onOpenApkModal={() => setIsApkModalOpen(true)}
         onOpenCallingModal={() => setIsCallingModalOpen(true)}
         onOpenPermissionsModal={() => setIsPermissionsModalOpen(true)}
+        onOpenScreenshotModal={() => setIsScreenshotModalOpen(true)}
+        onOpenWeatherModal={() => setIsWeatherModalOpen(true)}
         onSelectLanguage={switchLanguage}
         onToggleAutoPlay={handleToggleAutoPlay}
         onToggleVoiceMute={handleToggleVoiceMute}
@@ -5397,12 +5582,10 @@ export default function App() {
           deviceDiagnostics={deviceDiagnostics}
           wakeWordStatus={wakeWordStatus}
           savedWakePhrase={savedWakePhrase}
-          enabledWakeAliases={enabledWakeAliases}
           voiceLifecycleState={voiceLifecycleState}
           onStartBackgroundWakeWord={handleStartBackgroundWakeWord}
           onStopBackgroundWakeWord={handleStopBackgroundWakeWord}
           onUpdateWakePhrase={handleUpdateWakePhrase}
-          onToggleWakeAlias={handleToggleWakeAlias}
           onToggleLiveMode={handleToggleLiveMode}
           onOpenBatterySettings={() => {
             const bridge = getNativeAndroidBridge();
@@ -5444,9 +5627,35 @@ export default function App() {
             setIsSettingsModalOpen(false);
             setIsChatDrawerOpen(true);
           }}
+          onToggleStrictAnswerMode={handleToggleStrictAnswerMode}
           onGeminiKeyChanged={handleManualReconnectLive}
         />
       </ErrorBoundary>
+
+      {/* Screenshot Capture & Gemini Vision Analysis Modal */}
+      <ScreenshotModal
+        isOpen={isScreenshotModalOpen}
+        onClose={() => setIsScreenshotModalOpen(false)}
+        activeLanguage={activeLanguage}
+        strictAnswerMode={strictAnswerMode}
+        initialImageBase64={screenshotInitialBase64}
+        initialVisibleText={screenshotInitialText}
+        onTriggerClickElement={(targetLabel) => {
+          void executeValidatedAssistantTool('click_visible_element', { target: targetLabel });
+        }}
+        onSpeakSummary={(summaryText) => {
+          speakShortLocalConfirmation(summaryText);
+        }}
+      />
+
+      {/* Real-Time Live Weather Intelligence Modal */}
+      <WeatherModal
+        isOpen={isWeatherModalOpen}
+        onClose={() => setIsWeatherModalOpen(false)}
+        activeLanguage={activeLanguage}
+        initialReport={latestWeatherReport}
+        onReportLoaded={(report) => setLatestWeatherReport(report)}
+      />
 
       {/* Backend Health, Permissions & Background Setup Wizard Modal */}
       <PermissionsSetupModal

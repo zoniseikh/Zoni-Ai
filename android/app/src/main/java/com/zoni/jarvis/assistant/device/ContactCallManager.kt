@@ -410,9 +410,16 @@ object SmartContactMatcher {
         val cleanQuery = normalizeDisplayText(rawQuery).lowercase(java.util.Locale.ROOT)
         if (cleanQuery.isEmpty()) return emptyList()
 
+        val queryDigits = NumberNormalizer.convertDigitsToAscii(cleanQuery).filter { it.isDigit() }
         val uniqueContacts = deduplicateContacts(contacts)
         val matched = uniqueContacts
-            .filter { contact -> matchesPrefixQuery(contact.displayName, cleanQuery) }
+            .filter { contact ->
+                matchesPrefixQuery(contact.displayName, cleanQuery) ||
+                    (queryDigits.length >= 3 && contact.phoneNumbers.any { phone ->
+                        val phoneDigits = NumberNormalizer.convertDigitsToAscii(phone).filter { it.isDigit() }
+                        phoneDigits.contains(queryDigits)
+                    })
+            }
             .sortedWith(
                 compareByDescending<ContactMatch> {
                     normalizeDisplayText(it.displayName).lowercase(java.util.Locale.ROOT) == cleanQuery
@@ -455,9 +462,20 @@ object SmartContactMatcher {
         }
 
         val uniqueContacts = deduplicateContacts(contacts)
+        val queryDigits = NumberNormalizer.convertDigitsToAscii(cleanQuery).filter { it.isDigit() }
 
         val scored = uniqueContacts.mapNotNull { contact ->
-            val score = scoreContactName(contact.displayName, cleanQuery)
+            val nameScore = scoreContactName(contact.displayName, cleanQuery)
+            val phoneScore = if (queryDigits.length >= 4) {
+                val matchedPhone = contact.phoneNumbers.any { phone ->
+                    val pDigits = NumberNormalizer.convertDigitsToAscii(phone).filter { it.isDigit() }
+                    pDigits.endsWith(queryDigits) || pDigits.contains(queryDigits)
+                }
+                if (matchedPhone) 98 else 0
+            } else {
+                0
+            }
+            val score = max(nameScore, phoneScore)
             if (score < 70) return@mapNotNull null
             Pair(contact, score)
         }.sortedWith(compareByDescending<Pair<ContactMatch, Int>> { it.second }.thenBy { it.first.displayName.lowercase() })

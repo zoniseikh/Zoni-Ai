@@ -1,5 +1,6 @@
 package com.zoni.jarvis.assistant.screen
 
+import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
@@ -9,13 +10,19 @@ import android.hardware.display.VirtualDisplay
 import android.media.ImageReader
 import android.media.projection.MediaProjection
 import android.media.projection.MediaProjectionManager
+import android.os.Build
+import android.os.Environment
 import android.os.Handler
 import android.os.HandlerThread
+import android.provider.MediaStore
 import android.util.Base64
 import android.util.DisplayMetrics
 import android.view.WindowManager
+import androidx.core.content.FileProvider
 import com.zoni.jarvis.assistant.service.ScreenCaptureService
 import java.io.ByteArrayOutputStream
+import java.io.File
+import java.io.FileOutputStream
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 
@@ -24,6 +31,13 @@ data class ScreenCaptureFrameResult(
     val base64Jpeg: String = "",
     val width: Int = 0,
     val height: Int = 0,
+    val error: String = ""
+)
+
+data class ScreenshotActionResult(
+    val success: Boolean,
+    val savedPath: String = "",
+    val message: String = "",
     val error: String = ""
 )
 
@@ -231,5 +245,123 @@ object ScreenCaptureManager {
             return context.resources.displayMetrics
         }
         return metrics
+    }
+
+    /**
+     * Saves a captured JPEG screenshot to Android Pictures/ZoniAI (MediaStore on API 29+,
+     * app-scoped external Pictures directory fallback on API 26-28).
+     */
+    fun saveScreenshotToGallery(context: Context, rawBase64Jpeg: String): ScreenshotActionResult {
+        val cleanBase64 = rawBase64Jpeg.substringAfter("base64,", rawBase64Jpeg).trim()
+        if (cleanBase64.isEmpty()) {
+            return ScreenshotActionResult(success = false, error = "Screenshot image data is empty.")
+        }
+        val bytes = try {
+            Base64.decode(cleanBase64, Base64.DEFAULT)
+        } catch (_: Exception) {
+            return ScreenshotActionResult(success = false, error = "Invalid screenshot image encoding.")
+        }
+        if (bytes.isEmpty()) {
+            return ScreenshotActionResult(success = false, error = "Decoded screenshot was empty.")
+        }
+
+        val fileName = "ZoniAI_${System.currentTimeMillis()}.jpg"
+        return try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                val values = ContentValues().apply {
+                    put(MediaStore.Images.Media.DISPLAY_NAME, fileName)
+                    put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg")
+                    put(MediaStore.Images.Media.RELATIVE_PATH, "${Environment.DIRECTORY_PICTURES}/ZoniAI")
+                    put(MediaStore.Images.Media.IS_PENDING, 1)
+                }
+                val resolver = context.contentResolver
+                val uri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
+                    ?: return ScreenshotActionResult(success = false, error = "Could not create MediaStore entry.")
+                resolver.openOutputStream(uri)?.use { os ->
+                    os.write(bytes)
+                    os.flush()
+                }
+                values.clear()
+                values.put(MediaStore.Images.Media.IS_PENDING, 0)
+                resolver.update(uri, values, null, null)
+                ScreenshotActionResult(
+                    success = true,
+                    savedPath = "Pictures/ZoniAI/$fileName",
+                    message = "Screenshot saved to Pictures/ZoniAI/$fileName."
+                )
+            } else {
+                val dir = File(context.getExternalFilesDir(Environment.DIRECTORY_PICTURES), "ZoniAI")
+                if (!dir.exists()) dir.mkdirs()
+                val outFile = File(dir, fileName)
+                FileOutputStream(outFile).use { os ->
+                    os.write(bytes)
+                    os.flush()
+                }
+                ScreenshotActionResult(
+                    success = true,
+                    savedPath = outFile.absolutePath,
+                    message = "Screenshot saved to ${outFile.name}."
+                )
+            }
+        } catch (e: Exception) {
+            ScreenshotActionResult(
+                success = false,
+                error = e.message ?: "Failed to save screenshot."
+            )
+        }
+    }
+
+    /**
+     * Shares a captured JPEG screenshot cleanly via FileProvider + Android Share Sheet
+     * (never triggers FileUriExposedException).
+     */
+    fun shareScreenshot(context: Context, rawBase64Jpeg: String): ScreenshotActionResult {
+        val cleanBase64 = rawBase64Jpeg.substringAfter("base64,", rawBase64Jpeg).trim()
+        if (cleanBase64.isEmpty()) {
+            return ScreenshotActionResult(success = false, error = "Screenshot image data is empty.")
+        }
+        val bytes = try {
+            Base64.decode(cleanBase64, Base64.DEFAULT)
+        } catch (_: Exception) {
+            return ScreenshotActionResult(success = false, error = "Invalid screenshot image encoding.")
+        }
+        if (bytes.isEmpty()) {
+            return ScreenshotActionResult(success = false, error = "Decoded screenshot was empty.")
+        }
+        return try {
+            val cacheDir = File(context.cacheDir, "screenshots")
+            if (!cacheDir.exists()) cacheDir.mkdirs()
+            // Prune older cached screenshots to keep storage clean
+            cacheDir.listFiles()?.sortedByDescending { it.lastModified() }?.drop(5)?.forEach {
+                try { it.delete() } catch (_: Exception) {}
+            }
+            val shareFile = File(cacheDir, "zoni_screenshot_${System.currentTimeMillis()}.jpg")
+            FileOutputStream(shareFile).use { os ->
+                os.write(bytes)
+                os.flush()
+            }
+            val authority = "${context.packageName}.fileprovider"
+            val contentUri = FileProvider.getUriForFile(context, authority, shareFile)
+            val shareIntent = Intent(Intent.ACTION_SEND).apply {
+                type = "image/jpeg"
+                putExtra(Intent.EXTRA_STREAM, contentUri)
+                putExtra(Intent.EXTRA_SUBJECT, "ZONI AI Screenshot")
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            val chooser = Intent.createChooser(shareIntent, "Share Screenshot").apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            context.startActivity(chooser)
+            ScreenshotActionResult(
+                success = true,
+                savedPath = shareFile.name,
+                message = "Opened Android Share sheet for screenshot."
+            )
+        } catch (e: Exception) {
+            ScreenshotActionResult(
+                success = false,
+                error = e.message ?: "Failed to share screenshot."
+            )
+        }
     }
 }

@@ -367,13 +367,21 @@ class DeviceActionExecutor(private val context: Context) {
                     )
                 }
                 val candidates = resolveContactCandidates(query)
+                val firstSpoken = if (candidates.length() > 0) {
+                    candidates.optJSONObject(0)?.optString("spokenPhone", "").orEmpty()
+                } else ""
+                val firstName = if (candidates.length() > 0) {
+                    candidates.optJSONObject(0)?.optString("name", query).orEmpty()
+                } else query
                 TypedActionResult(
                     actionId = request.actionId,
                     actionType = request.actionType.toolName,
                     success = candidates.length() > 0,
                     verified = true,
                     status = if (candidates.length() > 0) "found" else "contact_not_found",
-                    message = if (candidates.length() > 0) {
+                    message = if (candidates.length() == 1 && firstSpoken.isNotBlank()) {
+                        "$firstName — $firstSpoken"
+                    } else if (candidates.length() > 0) {
                         "Found ${candidates.length()} matching contact entries for \"$query\"."
                     } else {
                         "No contact matching \"$query\" was found."
@@ -694,6 +702,220 @@ class DeviceActionExecutor(private val context: Context) {
                 request,
                 simCallManager.endActiveCallAsJson()
             )
+
+            AllowedActionType.WHATSAPP_DELETE_MESSAGE -> {
+                val query = (args["message_query"] ?: args["query"] ?: args["target"] ?: "").trim()
+                val selectLast = args["select_last"].equals("true", ignoreCase = true) || query.isBlank()
+                val scopeRaw = (args["scope"] ?: "delete_for_me").trim().lowercase()
+                val scope = if (scopeRaw.contains("everyone") || scopeRaw.contains("সবার")) {
+                    com.zoni.jarvis.assistant.service.WhatsAppDeleteScope.DELETE_FOR_EVERYONE
+                } else {
+                    com.zoni.jarvis.assistant.service.WhatsAppDeleteScope.DELETE_FOR_ME
+                }
+                val confirmed = args["confirmed"].equals("true", ignoreCase = true)
+                if (!confirmed) {
+                    val pendingId = "del_msg_${java.util.UUID.randomUUID().toString().take(8)}"
+                    pendingDrafts[pendingId] = PendingConfirmationDraft(
+                        pendingActionId = pendingId,
+                        actionType = AllowedActionType.WHATSAPP_DELETE_MESSAGE,
+                        recipientName = if (selectLast && query.isBlank()) "last_message" else query,
+                        phoneNumber = scope.name,
+                        messageText = query,
+                        targetAppName = "WhatsApp"
+                    )
+                    val scopeLabel = if (scope == com.zoni.jarvis.assistant.service.WhatsAppDeleteScope.DELETE_FOR_EVERYONE) {
+                        "Delete for everyone"
+                    } else {
+                        "Delete for me"
+                    }
+                    return TypedActionResult(
+                        actionId = request.actionId,
+                        actionType = request.actionType.toolName,
+                        success = true,
+                        verified = true,
+                        awaitingConfirmation = true,
+                        pendingActionId = pendingId,
+                        status = "awaiting_confirmation",
+                        message = "Confirm single WhatsApp message deletion ($scopeLabel)${if (query.isNotBlank()) " matching \"$query\"" else " (latest message)"}? Only that single message will be deleted, never the whole chat.",
+                        data = JSONObject()
+                            .put("pendingActionId", pendingId)
+                            .put("scope", scope.name)
+                            .put("messageQuery", query)
+                            .put("selectLast", selectLast)
+                    )
+                }
+                val outcome = ZoniAccessibilityService.deleteSingleWhatsAppMessage(
+                    messageQuery = query,
+                    selectLastMessage = selectLast,
+                    scope = scope,
+                    confirmed = true
+                )
+                wrapAccessibilityResult(request, outcome.toJson())
+            }
+
+            AllowedActionType.WHATSAPP_DELETE_CHAT -> {
+                val contactName = (args["contact_name"] ?: args["recipient"] ?: args["target"] ?: "").trim()
+                if (contactName.isBlank()) {
+                    return TypedActionResult(
+                        actionId = request.actionId,
+                        actionType = request.actionType.toolName,
+                        success = false,
+                        status = "missing_argument",
+                        message = "Please specify which WhatsApp conversation you want to delete.",
+                        failureReason = "missing_contact_name"
+                    )
+                }
+                val confirmed = args["confirmed"].equals("true", ignoreCase = true)
+                if (!confirmed) {
+                    val pendingId = "del_chat_${java.util.UUID.randomUUID().toString().take(8)}"
+                    pendingDrafts[pendingId] = PendingConfirmationDraft(
+                        pendingActionId = pendingId,
+                        actionType = AllowedActionType.WHATSAPP_DELETE_CHAT,
+                        recipientName = contactName,
+                        phoneNumber = "",
+                        messageText = "",
+                        targetAppName = "WhatsApp"
+                    )
+                    return TypedActionResult(
+                        actionId = request.actionId,
+                        actionType = request.actionType.toolName,
+                        success = true,
+                        verified = true,
+                        awaitingConfirmation = true,
+                        pendingActionId = pendingId,
+                        status = "awaiting_confirmation",
+                        message = "Confirm deleting the entire WhatsApp conversation with \"$contactName\"? This removes the full chat thread from your chat list.",
+                        data = JSONObject()
+                            .put("pendingActionId", pendingId)
+                            .put("contactName", contactName)
+                    )
+                }
+                val outcome = ZoniAccessibilityService.deleteWhatsAppConversation(
+                    contactName = contactName,
+                    confirmed = true
+                )
+                wrapAccessibilityResult(request, outcome.toJson())
+            }
+
+            AllowedActionType.CAPTURE_SCREENSHOT -> {
+                val (isProtected, blockReason) = ZoniAccessibilityService.isCurrentScreenProtected()
+                if (isProtected) {
+                    return TypedActionResult(
+                        actionId = request.actionId,
+                        actionType = request.actionType.toolName,
+                        success = false,
+                        verified = true,
+                        status = "blocked",
+                        message = blockReason.ifBlank { "Screenshot blocked on protected banking, payment, or password screen." },
+                        failureReason = "protected_banking_or_auth_screen"
+                    )
+                }
+                val frame = ScreenCaptureManager.captureSingleFrameBase64(context)
+                if (!frame.success || frame.base64Jpeg.isBlank()) {
+                    return TypedActionResult(
+                        actionId = request.actionId,
+                        actionType = request.actionType.toolName,
+                        success = false,
+                        verified = true,
+                        status = if (ScreenCaptureManager.isActive()) "failed" else "permission_missing",
+                        message = frame.error.ifBlank { "Screen capture consent (MediaProjection) is required to take a screenshot." },
+                        failureReason = if (ScreenCaptureManager.isActive()) "screenshot_capture_failed" else "media_projection_not_granted",
+                        requiredPermissions = listOf("MEDIA_PROJECTION")
+                    )
+                }
+                val shouldSave = args["save"].equals("true", ignoreCase = true)
+                var savedPath = ""
+                if (shouldSave) {
+                    val saveRes = ScreenCaptureManager.saveScreenshotToGallery(context, frame.base64Jpeg)
+                    if (saveRes.success) savedPath = saveRes.savedPath
+                }
+                TypedActionResult(
+                    actionId = request.actionId,
+                    actionType = request.actionType.toolName,
+                    success = true,
+                    verified = true,
+                    status = "executed",
+                    message = if (savedPath.isNotBlank()) "Screenshot captured and saved to $savedPath." else "Screenshot captured (${frame.width}x${frame.height}).",
+                    data = JSONObject()
+                        .put("width", frame.width)
+                        .put("height", frame.height)
+                        .put("savedPath", savedPath)
+                        .put("hasBase64", true)
+                )
+            }
+
+            AllowedActionType.ANALYZE_SCREEN -> {
+                val (isProtected, blockReason) = ZoniAccessibilityService.isCurrentScreenProtected()
+                if (isProtected) {
+                    return TypedActionResult(
+                        actionId = request.actionId,
+                        actionType = request.actionType.toolName,
+                        success = false,
+                        verified = true,
+                        status = "blocked",
+                        message = blockReason.ifBlank { "Screen analysis blocked on protected banking, payment, or password screen." },
+                        failureReason = "protected_banking_or_auth_screen"
+                    )
+                }
+                val visibleText = ZoniAccessibilityService.getVisibleScreenText(80)
+                val activePkg = ZoniAccessibilityService.instance?.getActivePackageName().orEmpty()
+                val captureAvailable = ScreenCaptureManager.isActive()
+                TypedActionResult(
+                    actionId = request.actionId,
+                    actionType = request.actionType.toolName,
+                    success = visibleText.isNotBlank() || captureAvailable,
+                    verified = true,
+                    status = if (visibleText.isNotBlank() || captureAvailable) "executed" else "permission_missing",
+                    message = if (visibleText.isNotBlank()) {
+                        "Captured visible screen context from ${activePkg.ifBlank { "active app" }}."
+                    } else if (captureAvailable) {
+                        "Screen capture is active and ready for Gemini Vision analysis."
+                    } else {
+                        "Enable Zoni Accessibility Service or Screen Capture to analyze your screen."
+                    },
+                    data = JSONObject()
+                        .put("activePackage", activePkg)
+                        .put("visibleText", visibleText.take(2400))
+                        .put("screenCaptureActive", captureAvailable)
+                )
+            }
+
+            AllowedActionType.GET_WEATHER -> {
+                val city = (args["city"] ?: args["location"] ?: "").trim()
+                val lat = args["lat"]?.toDoubleOrNull()
+                val lon = args["lon"]?.toDoubleOrNull()
+                val lang = (args["language"] ?: "bn-BD").trim()
+                val scope = (args["scope"] ?: "today").trim()
+                val report = com.zoni.jarvis.assistant.data.WeatherRepository.fetchLiveWeatherBlocking(
+                    city = city,
+                    lat = lat,
+                    lon = lon,
+                    languageCode = lang
+                )
+                if (!report.success) {
+                    return TypedActionResult(
+                        actionId = request.actionId,
+                        actionType = request.actionType.toolName,
+                        success = false,
+                        verified = true,
+                        status = "failed",
+                        message = report.error.ifBlank { "Could not fetch live weather data." },
+                        failureReason = "weather_fetch_failed"
+                    )
+                }
+                val spoken = com.zoni.jarvis.assistant.data.WeatherRepository.formatSpokenSummary(report, scope, lang)
+                TypedActionResult(
+                    actionId = request.actionId,
+                    actionType = request.actionType.toolName,
+                    success = true,
+                    verified = true,
+                    status = "executed",
+                    message = spoken,
+                    data = JSONObject(report.toJson())
+                        .put("spokenSummary", spoken)
+                        .put("scope", scope)
+                )
+            }
         }
     }
 
@@ -1747,6 +1969,48 @@ class DeviceActionExecutor(private val context: Context) {
                 ).toJson()
             }
 
+            AllowedActionType.WHATSAPP_DELETE_MESSAGE -> {
+                val scope = try {
+                    com.zoni.jarvis.assistant.service.WhatsAppDeleteScope.valueOf(draft.phoneNumber)
+                } catch (_: Exception) {
+                    com.zoni.jarvis.assistant.service.WhatsAppDeleteScope.DELETE_FOR_ME
+                }
+                val selectLast = draft.recipientName == "last_message" || draft.messageText.isBlank()
+                val outcome = ZoniAccessibilityService.deleteSingleWhatsAppMessage(
+                    messageQuery = draft.messageText,
+                    selectLastMessage = selectLast,
+                    scope = scope,
+                    confirmed = true
+                )
+                TypedActionResult(
+                    actionId = draft.pendingActionId,
+                    actionType = draft.actionType.toolName,
+                    success = outcome.success,
+                    verified = outcome.verified,
+                    status = outcome.executionStatus.ifBlank { if (outcome.success) "executed" else "failed" },
+                    message = outcome.message,
+                    failureReason = outcome.failureReason,
+                    data = outcome.data
+                ).toJson()
+            }
+
+            AllowedActionType.WHATSAPP_DELETE_CHAT -> {
+                val outcome = ZoniAccessibilityService.deleteWhatsAppConversation(
+                    contactName = draft.recipientName,
+                    confirmed = true
+                )
+                TypedActionResult(
+                    actionId = draft.pendingActionId,
+                    actionType = draft.actionType.toolName,
+                    success = outcome.success,
+                    verified = outcome.verified,
+                    status = outcome.executionStatus.ifBlank { if (outcome.success) "executed" else "failed" },
+                    message = outcome.message,
+                    failureReason = outcome.failureReason,
+                    data = outcome.data
+                ).toJson()
+            }
+
             else -> TypedActionResult(
                 actionId = draft.pendingActionId,
                 actionType = draft.actionType.toolName,
@@ -1810,7 +2074,14 @@ class DeviceActionExecutor(private val context: Context) {
             val phoneKey = SmartContactMatcher.canonicalPhoneKey(phone)
             if (phoneKey.isEmpty()) return
             if (seenKeys.add("$nameKey|$phoneKey")) {
-                arr.put(JSONObject().put("id", id).put("name", name).put("phone", phone))
+                val spokenPhone = NumberNormalizer.formatPhoneNumberForSpeech(phone, languageCode = "bn-BD", includePrefixWord = true)
+                arr.put(
+                    JSONObject()
+                        .put("id", id)
+                        .put("name", name)
+                        .put("phone", phone)
+                        .put("spokenPhone", spokenPhone)
+                )
             }
         }
         when (val res = contactCallManager.resolveContact(query)) {

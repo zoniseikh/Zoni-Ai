@@ -57,7 +57,12 @@ enum class AllowedActionType(
     VERIFY_WHATSAPP_SEND("verify_whatsapp_send", listOf("ACCESSIBILITY_SERVICE"), false, 4000L),
     ANSWER_INCOMING_CALL("answer_incoming_call", listOf("READ_PHONE_STATE", "ANSWER_PHONE_CALLS"), false, 4000L),
     REJECT_INCOMING_CALL("reject_incoming_call", listOf("READ_PHONE_STATE", "ANSWER_PHONE_CALLS"), false, 4000L),
-    END_ACTIVE_CALL("end_active_call", listOf("READ_PHONE_STATE", "ANSWER_PHONE_CALLS"), false, 4000L);
+    END_ACTIVE_CALL("end_active_call", listOf("READ_PHONE_STATE", "ANSWER_PHONE_CALLS"), false, 4000L),
+    WHATSAPP_DELETE_MESSAGE("whatsapp_delete_message", listOf("ACCESSIBILITY_SERVICE"), true, 8000L),
+    WHATSAPP_DELETE_CHAT("whatsapp_delete_chat", listOf("ACCESSIBILITY_SERVICE"), true, 8000L),
+    CAPTURE_SCREENSHOT("capture_screenshot", listOf("MEDIA_PROJECTION"), false, 5000L),
+    ANALYZE_SCREEN("analyze_screen", listOf("ACCESSIBILITY_SERVICE"), false, 8000L),
+    GET_WEATHER("get_weather", emptyList(), false, 8000L);
 
     companion object {
         fun fromToolName(name: String?): AllowedActionType? {

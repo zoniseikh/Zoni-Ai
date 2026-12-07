@@ -14,13 +14,11 @@ import { verifyDirectGeminiApiKey } from '../utils/geminiDirectClient';
 import type { DeviceActionDiagnosticsState } from '../utils/liveToolRelay';
 import { ASSISTANT_TOOL_SPECS } from '../utils/assistantActionRegistry';
 import {
-  DEFAULT_WAKE_WORD_ALIASES,
   DEFAULT_WAKE_WORD_CONFIG,
-  WAKE_WORD_ALIAS_CATALOG,
+  deriveHandsFreeStatusLabel,
   deriveWakeDiagnosticsPanel,
   deriveWakeWordErrorReason,
   deriveWakeWordSectionState,
-  type WakeWordAliasId,
   type WakeWordStatusSnapshot,
   type VoiceLifecycleState,
 } from '../utils/voiceLifecycle';
@@ -55,6 +53,9 @@ import {
   Trash2,
   Database,
   Sliders,
+  Zap,
+  Volume1,
+  Lock,
 } from 'lucide-react';
 import { getPermanentStorageHealth } from '../utils/localMemory';
 import type { PermanentStorageHealth } from '../utils/permanentMemoryBackup';
@@ -63,6 +64,18 @@ import {
   resolveVoiceModulationProfile,
   type VoiceModulationProfile,
 } from '../utils/voiceModulation';
+import {
+  activateNativeBackgroundCommandMode,
+  clearNativeSpeakerVoiceprint,
+  getNativeSpeakerVerificationStatus,
+  getNativeVolumeButtonGestureConfig,
+  setNativeSpeakerVerificationConfig,
+  setNativeStrictAnswerMode,
+  setNativeVolumeButtonGestureConfig,
+  type NativeSpeakerVerificationStatus,
+  type NativeVolumeButtonGestureConfig,
+  type NativeVolumeGestureType,
+} from '../utils/androidBridge';
 
 export type GeminiConnectionSnapshot = ServerHealthSnapshot;
 export type BackendHealthSnapshot = ServerHealthSnapshot;
@@ -87,16 +100,15 @@ interface ZoniSettingsModalProps {
   onGeminiKeyChanged?: () => void;
   wakeWordStatus?: WakeWordStatusSnapshot | null;
   savedWakePhrase?: string;
-  enabledWakeAliases?: readonly WakeWordAliasId[];
   voiceLifecycleState?: VoiceLifecycleState;
   onStartBackgroundWakeWord?: () => void;
   onStopBackgroundWakeWord?: () => void;
   onUpdateWakePhrase?: (phrase: string) => void;
-  onToggleWakeAlias?: (aliasId: WakeWordAliasId) => void;
   onToggleLiveMode?: () => void;
   onOpenBatterySettings?: () => void;
   onRequestMicPermission?: () => void;
   onOpenArchiveDrawer?: () => void;
+  onToggleStrictAnswerMode?: (enabled: boolean) => void;
 }
 
 export const ZoniSettingsModal: React.FC<ZoniSettingsModalProps> = ({
@@ -119,16 +131,15 @@ export const ZoniSettingsModal: React.FC<ZoniSettingsModalProps> = ({
   onGeminiKeyChanged,
   wakeWordStatus,
   savedWakePhrase,
-  enabledWakeAliases,
   voiceLifecycleState = 'IDLE',
   onStartBackgroundWakeWord,
   onStopBackgroundWakeWord,
   onUpdateWakePhrase,
-  onToggleWakeAlias,
   onToggleLiveMode,
   onOpenBatterySettings,
   onRequestMicPermission,
   onOpenArchiveDrawer,
+  onToggleStrictAnswerMode,
 }) => {
   const [isEditingCustom, setIsEditingCustom] = useState(false);
   const [customInput, setCustomInput] = useState(selectedAffectionName || 'Boss');
@@ -144,6 +155,11 @@ export const ZoniSettingsModal: React.FC<ZoniSettingsModalProps> = ({
   const [keyStatusVersion, setKeyStatusVersion] = useState(0);
   const [archiveHealth, setArchiveHealth] = useState<PermanentStorageHealth | null>(null);
   const [modulationSavedNotice, setModulationSavedNotice] = useState<string | null>(null);
+  const [volumeGestureConfig, setVolumeGestureConfig] =
+    useState<NativeVolumeButtonGestureConfig | null>(null);
+  const [volumeGestureNotice, setVolumeGestureNotice] = useState<string | null>(null);
+  const [speakerStatus, setSpeakerStatus] = useState<NativeSpeakerVerificationStatus | null>(null);
+  const [speakerNotice, setSpeakerNotice] = useState<string | null>(null);
 
   useEffect(() => {
     setCustomInput(selectedAffectionName || 'Boss');
@@ -155,6 +171,10 @@ export const ZoniSettingsModal: React.FC<ZoniSettingsModalProps> = ({
     void getPermanentStorageHealth().then((h) => {
       if (mounted) setArchiveHealth(h);
     });
+    const volCfg = getNativeVolumeButtonGestureConfig();
+    if (mounted) setVolumeGestureConfig(volCfg);
+    const spkCfg = getNativeSpeakerVerificationStatus();
+    if (mounted) setSpeakerStatus(spkCfg);
     return () => {
       mounted = false;
     };
@@ -755,25 +775,39 @@ export const ZoniSettingsModal: React.FC<ZoniSettingsModalProps> = ({
               sectionState: wakeWordSectionState,
               bridgeConnected,
             });
-            const activeAliases: readonly WakeWordAliasId[] =
-              enabledWakeAliases ??
-              wakeWordStatus?.enabledAliases ??
-              DEFAULT_WAKE_WORD_ALIASES;
             const resolvedSavedPhrase =
               wakeWordStatus?.wakePhrase ||
               savedWakePhrase ||
               DEFAULT_WAKE_WORD_CONFIG.wakePhrase;
             const activeDetectorPhrase = wakeWordStatus?.activeDetectorPhrase || '';
-            const activeDetectorAliases = wakeWordStatus?.activeDetectorAliases || [];
             const detectorMatchesSaved =
               Boolean(activeDetectorPhrase) &&
-              activeDetectorPhrase.toLowerCase() === resolvedSavedPhrase.toLowerCase() &&
-              activeDetectorAliases.length === activeAliases.length &&
-              activeAliases.every((a) => activeDetectorAliases.includes(a));
+              activeDetectorPhrase.toLowerCase() === resolvedSavedPhrase.toLowerCase();
             const commandMicReady = Boolean(wakeWordStatus?.commandMicrophoneReady);
             const geminiBgConnected = Boolean(wakeWordStatus?.geminiConnected);
             const diagnosticStage = wakeWordStatus?.diagnosticStage || 'IDLE';
             const diagnosticRows = deriveWakeDiagnosticsPanel(wakeWordStatus, bridgeConnected);
+            const handsFreeStatus = deriveHandsFreeStatusLabel({
+              wakeWordStatus,
+              sectionState: wakeWordSectionState,
+              bridgeConnected,
+            });
+            const micPermGranted = Boolean(wakeWordStatus?.micPermissionGranted);
+            const handsFreeToggleOn = Boolean(
+              bridgeConnected &&
+                micPermGranted &&
+                (wakeWordStatus?.wakeWordEnabled || wakeWordStatus?.backgroundServiceRunning)
+            );
+            const handsFreeToneClass =
+              handsFreeStatus.tone === 'ok'
+                ? 'text-emerald-300'
+                : handsFreeStatus.tone === 'active'
+                ? 'text-cyan-300'
+                : handsFreeStatus.tone === 'warn'
+                ? 'text-amber-300'
+                : handsFreeStatus.tone === 'error'
+                ? 'text-rose-300'
+                : 'text-slate-400';
             return (
           <section
             data-testid="wake-word-settings-section"
@@ -783,7 +817,7 @@ export const ZoniSettingsModal: React.FC<ZoniSettingsModalProps> = ({
               <div className="flex items-center gap-2 min-w-0">
                 <Mic className="w-4 h-4 text-pink-400 shrink-0" />
                 <h4 className="font-sci-fi text-[11px] text-pink-300 tracking-wider uppercase truncate">
-                  4. On-Device Wake Word &amp; Background Service (&quot;Johnny&quot; / &quot;জনি&quot;)
+                  4. On-Device Wake Word &amp; Background Service
                 </h4>
               </div>
               <span
@@ -801,6 +835,7 @@ export const ZoniSettingsModal: React.FC<ZoniSettingsModalProps> = ({
                       wakeWordSectionState === 'PROCESSING' ||
                       wakeWordSectionState === 'CONNECTING' ||
                       wakeWordSectionState === 'ACTIVATING' ||
+                      wakeWordSectionState === 'GREETING' ||
                       wakeWordSectionState === 'WAKE_WORD_DETECTED' ||
                       wakeWordSectionState === 'PAUSED'
                     ? 'bg-cyan-950/60 border-cyan-500/50 text-cyan-300'
@@ -809,6 +844,48 @@ export const ZoniSettingsModal: React.FC<ZoniSettingsModalProps> = ({
               >
                 {wakeWordSectionState}
               </span>
+            </div>
+
+            {/* Hands-Free Wake Word ('Hey Johnny') Toggle & Real-Time Status */}
+            <div className="p-3 rounded-lg bg-slate-950/80 border border-pink-500/30 flex items-center justify-between gap-3">
+              <div className="min-w-0 space-y-0.5">
+                <div className="font-hud text-xs font-bold text-pink-100">
+                  Hands-Free Wake Word (&apos;Hey Johnny&apos;)
+                </div>
+                <div
+                  data-testid="hands-free-status-label"
+                  className={`text-[11px] font-sans font-semibold ${handsFreeToneClass}`}
+                >
+                  {handsFreeStatus.label}
+                </div>
+                <div className="text-[10px] font-sans text-slate-400">
+                  Wake phrases: Hey Johnny, Johnny, Hey Zoni, Zoni, জনি, জোনি
+                </div>
+              </div>
+              <button
+                type="button"
+                role="switch"
+                aria-checked={handsFreeToggleOn}
+                aria-label="Hands-Free Wake Word ('Hey Johnny')"
+                data-testid="hands-free-wake-word-toggle"
+                onClick={() => {
+                  if (vitals.soundFxEnabled) playProceduralSfx('click');
+                  if (handsFreeToggleOn) {
+                    onStopBackgroundWakeWord?.();
+                  } else if (bridgeConnected && !micPermGranted && onRequestMicPermission) {
+                    onRequestMicPermission();
+                  } else {
+                    onStartBackgroundWakeWord?.();
+                  }
+                }}
+                className={`shrink-0 px-3 py-1.5 rounded-lg border text-xs font-hud font-bold cursor-pointer transition-all ${
+                  handsFreeToggleOn
+                    ? 'border-emerald-400/60 bg-emerald-950/70 text-emerald-200 shadow-[0_0_12px_rgba(16,185,129,0.25)]'
+                    : 'border-slate-700 bg-slate-900 text-slate-300 hover:border-pink-400/50'
+                }`}
+              >
+                {handsFreeToggleOn ? 'ON' : 'OFF'}
+              </button>
             </div>
 
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
@@ -922,16 +999,16 @@ export const ZoniSettingsModal: React.FC<ZoniSettingsModalProps> = ({
                 }
               >
                 {activeDetectorPhrase
-                  ? `"${activeDetectorPhrase}" (${activeDetectorAliases.length}/4 aliases · ${
+                  ? `"${activeDetectorPhrase}" (${
                       detectorMatchesSaved ? 'SYNCED' : 'RELOADING'
                     })`
                   : !bridgeConnected
-                  ? `"${resolvedSavedPhrase}" (${activeAliases.length}/4 aliases saved)`
+                  ? `"${resolvedSavedPhrase}" (saved)`
                   : 'DETECTOR INACTIVE'}
               </span>
             </div>
 
-            {/* 11-Stage Live Voice Pipeline Diagnostics (Honest Real-Time Status) */}
+            {/* 10-Stage Live Voice Pipeline Diagnostics (Honest Real-Time Status) */}
             <div
               data-testid="wake-diagnostics-panel"
               className="rounded-lg bg-slate-950/80 border border-cyan-500/20 p-2.5 space-y-1.5"
@@ -977,57 +1054,6 @@ export const ZoniSettingsModal: React.FC<ZoniSettingsModalProps> = ({
                         </span>
                       )}
                     </div>
-                  );
-                })}
-              </div>
-            </div>
-
-            {/* Individual Wake Phrase Alias Toggles (Primary: Johnny / জনি, Secondary: Hey Johnny / হে জনি) */}
-            <div className="space-y-2 pt-1">
-              <div className="flex items-center justify-between gap-2">
-                <span className="text-[10px] text-pink-300/90 uppercase tracking-wider font-bold">
-                  ACTIVE WAKE ALIASES (GREETING: &quot;হ্যাঁ, বলো।&quot;)
-                </span>
-                <span className="text-[10px] text-slate-400">
-                  {activeAliases.length}/{WAKE_WORD_ALIAS_CATALOG.length} ENABLED
-                </span>
-              </div>
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                {WAKE_WORD_ALIAS_CATALOG.map((alias) => {
-                  const isEnabled = activeAliases.includes(alias.id);
-                  return (
-                    <button
-                      key={alias.id}
-                      type="button"
-                      data-testid={`wake-alias-toggle-${alias.id}`}
-                      aria-pressed={isEnabled}
-                      onClick={() => {
-                        onToggleWakeAlias?.(alias.id);
-                        if (vitals.soundFxEnabled) playProceduralSfx('click');
-                      }}
-                      className={`p-2.5 rounded-lg border text-left transition-all cursor-pointer flex items-center justify-between gap-2 ${
-                        isEnabled
-                          ? 'border-emerald-400/60 bg-emerald-950/35 text-emerald-100'
-                          : 'border-slate-800 bg-slate-950/60 text-slate-400 hover:border-pink-500/40'
-                      }`}
-                    >
-                      <div className="min-w-0">
-                        <div className="flex items-center gap-1.5">
-                          <span className="font-hud font-bold text-xs">{alias.label}</span>
-                          <span className="text-[9px] text-slate-400 uppercase">{alias.languageLabel}</span>
-                        </div>
-                        <div className="text-[10px] text-slate-400 truncate mt-0.5">{alias.examples}</div>
-                      </div>
-                      <span
-                        className={`text-[9px] font-bold px-1.5 py-0.5 rounded border shrink-0 ${
-                          isEnabled
-                            ? 'bg-emerald-950 border-emerald-400/50 text-emerald-300'
-                            : 'bg-slate-900 border-slate-700 text-slate-500'
-                        }`}
-                      >
-                        {isEnabled ? 'ON' : 'OFF'}
-                      </span>
-                    </button>
                   );
                 })}
               </div>
@@ -1164,14 +1190,297 @@ export const ZoniSettingsModal: React.FC<ZoniSettingsModalProps> = ({
 
             <p className="text-[10px] font-sans text-slate-400 leading-relaxed">
               On-device wake word detection listens locally only for &ldquo;{resolvedSavedPhrase}&rdquo;
-              (Johnny / জনি / Hey Johnny / হে জনি / Johnny, Johnny / জনি জনি) with a visible Android
-              microphone notification and never streams ambient audio to Gemini until triggered. Screen-off
-              operation depends on Android OS battery optimization settings, OEM background restrictions,
-              and will stop if Android force-stops the app.
+              with a visible Android microphone notification and never streams ambient audio to Gemini
+              until triggered. Screen-off operation depends on Android OS battery optimization settings,
+              OEM background restrictions, and will stop if Android force-stops the app.
             </p>
           </section>
             );
           })()}
+
+          {/* SECTION 4B: STRICT ANSWER MODE, VOLUME BUTTON BACKGROUND ACTIVATION & VOICE ISOLATION */}
+          <section
+            data-testid="strict-volume-isolation-section"
+            className="p-4 rounded-xl bg-slate-900/60 border border-cyan-500/30 space-y-4 font-mono text-xs"
+          >
+            <div className="flex items-center justify-between gap-2 pb-1.5 border-b border-cyan-500/20">
+              <div className="flex items-center gap-2 min-w-0">
+                <Zap className="w-4 h-4 text-cyan-400 shrink-0" />
+                <h4 className="font-sci-fi text-[11px] text-cyan-300 tracking-wider uppercase truncate">
+                  4B. Strict Answer Mode, Volume Button Trigger &amp; Voice Isolation
+                </h4>
+              </div>
+              <span className="text-[10px] font-bold px-2 py-0.5 rounded border border-cyan-500/40 bg-cyan-950/60 text-cyan-200 shrink-0">
+                MK-IX CORE
+              </span>
+            </div>
+
+            {/* 1. Strict Answer Mode (Default ON) */}
+            <div className="p-3 rounded-lg bg-slate-950/75 border border-cyan-500/20 space-y-2">
+              <div className="flex items-center justify-between gap-3">
+                <div className="min-w-0">
+                  <div className="font-hud text-xs font-bold text-cyan-100">
+                    Strict Answer Mode (Default ON)
+                  </div>
+                  <p className="font-sans text-[11px] text-slate-400 leading-snug mt-0.5">
+                    Gives exact, direct, factual answers with zero unnecessary chatter and speaks clean
+                    10-digit phone numbers without saying &ldquo;+91&rdquo;.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  data-testid="toggle-strict-answer-mode-btn"
+                  onClick={() => {
+                    const next = !(vitals.strictAnswerMode !== false);
+                    setNativeStrictAnswerMode(next);
+                    onToggleStrictAnswerMode?.(next);
+                    if (vitals.soundFxEnabled) playProceduralSfx('click');
+                  }}
+                  className={`shrink-0 px-3 py-1.5 rounded-lg border text-xs font-hud font-bold cursor-pointer transition-all ${
+                    vitals.strictAnswerMode !== false
+                      ? 'border-emerald-500/50 bg-emerald-950/60 text-emerald-300'
+                      : 'border-slate-700 bg-slate-900 text-slate-400'
+                  }`}
+                >
+                  {vitals.strictAnswerMode !== false ? 'STRICT ON' : 'DETAILED'}
+                </button>
+              </div>
+            </div>
+
+            {/* 2. Volume Button Silent Background Activation */}
+            <div className="p-3 rounded-lg bg-slate-950/75 border border-cyan-500/20 space-y-2.5">
+              <div className="flex items-center justify-between gap-3">
+                <div className="min-w-0">
+                  <div className="font-hud text-xs font-bold text-cyan-100 flex items-center gap-1.5">
+                    <Volume1 className="w-3.5 h-3.5 text-cyan-400 shrink-0" />
+                    <span>Volume Button Silent Background Command Mode</span>
+                  </div>
+                  <p className="font-sans text-[11px] text-slate-400 leading-snug mt-0.5">
+                    Activates ZONI voice listening silently in the background via Accessibility Key
+                    Filtering without opening the app UI or disturbing your current screen.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  data-testid="toggle-volume-gesture-btn"
+                  onClick={() => {
+                    const nextEnabled = !(volumeGestureConfig?.enabled ?? true);
+                    const updated = setNativeVolumeButtonGestureConfig({
+                      enabled: nextEnabled,
+                      gestureType: volumeGestureConfig?.gestureType ?? 'double_volume_up',
+                    });
+                    if (updated) {
+                      setVolumeGestureConfig(updated);
+                      setVolumeGestureNotice(
+                        updated.enabled
+                          ? 'Volume button background trigger enabled.'
+                          : 'Volume button background trigger disabled.'
+                      );
+                    } else {
+                      setVolumeGestureNotice(
+                        'Android APK + Accessibility Service required to bind hardware volume buttons.'
+                      );
+                    }
+                    if (vitals.soundFxEnabled) playProceduralSfx('click');
+                  }}
+                  className={`shrink-0 px-3 py-1.5 rounded-lg border text-xs font-hud font-bold cursor-pointer transition-all ${
+                    (volumeGestureConfig?.enabled ?? true)
+                      ? 'border-emerald-500/50 bg-emerald-950/60 text-emerald-300'
+                      : 'border-slate-700 bg-slate-900 text-slate-400'
+                  }`}
+                >
+                  {(volumeGestureConfig?.enabled ?? true) ? 'ENABLED' : 'DISABLED'}
+                </button>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-1.5 font-hud">
+                {(
+                  [
+                    { id: 'double_volume_up', label: 'Double Vol Up' },
+                    { id: 'volume_up_down_chord', label: 'Vol Up + Down' },
+                    { id: 'long_press_volume_down', label: 'Long Vol Down' },
+                  ] as Array<{ id: NativeVolumeGestureType; label: string }>
+                ).map((opt) => {
+                  const active = (volumeGestureConfig?.gestureType ?? 'double_volume_up') === opt.id;
+                  return (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      onClick={() => {
+                        const updated = setNativeVolumeButtonGestureConfig({
+                          enabled: volumeGestureConfig?.enabled ?? true,
+                          gestureType: opt.id,
+                        });
+                        if (updated) {
+                          setVolumeGestureConfig(updated);
+                          setVolumeGestureNotice(`Gesture set to ${opt.label}.`);
+                        } else {
+                          setVolumeGestureNotice(
+                            `Saved preference (${opt.label}) — active inside installed Android APK.`
+                          );
+                        }
+                        if (vitals.soundFxEnabled) playProceduralSfx('click');
+                      }}
+                      className={`px-2.5 py-1.5 rounded-lg border text-[11px] font-bold cursor-pointer transition-all ${
+                        active
+                          ? 'border-cyan-400/70 bg-cyan-950/60 text-cyan-200'
+                          : 'border-slate-800 bg-slate-900/60 text-slate-400 hover:border-cyan-500/40'
+                      }`}
+                    >
+                      {opt.label}
+                    </button>
+                  );
+                })}
+              </div>
+
+              <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                <span className="text-[10px] text-slate-400">
+                  ACCESSIBILITY KEY FILTER:{' '}
+                  <strong
+                    className={
+                      volumeGestureConfig?.accessibilityConnected
+                        ? 'text-emerald-400'
+                        : 'text-amber-300'
+                    }
+                  >
+                    {volumeGestureConfig
+                      ? volumeGestureConfig.accessibilityConnected
+                        ? 'CONNECTED'
+                        : 'ENABLE ACCESSIBILITY'
+                      : 'ANDROID APK ONLY'}
+                  </strong>
+                </span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const res = activateNativeBackgroundCommandMode('settings_test');
+                    setVolumeGestureNotice(res.message);
+                  }}
+                  className="px-2.5 py-1 rounded-lg border border-cyan-500/40 bg-cyan-950/50 hover:bg-cyan-900/60 text-cyan-200 font-hud text-[10px] font-bold cursor-pointer"
+                >
+                  TEST SILENT BACKGROUND LISTEN
+                </button>
+              </div>
+
+              {volumeGestureNotice && (
+                <p className="text-[11px] font-sans text-cyan-200">{volumeGestureNotice}</p>
+              )}
+
+              <p className="text-[10px] font-sans text-slate-400 leading-relaxed">
+                Honest Android note: hardware volume key interception requires Zoni Accessibility
+                Service to be enabled. On some OEM phones (MIUI, ColorOS, OneUI), Android may block
+                volume key events while the screen is fully locked/asleep; normal single presses
+                always pass through to system volume unchanged.
+              </p>
+            </div>
+
+            {/* 3. Voice Isolation & Speaker Verification */}
+            <div className="p-3 rounded-lg bg-slate-950/75 border border-cyan-500/20 space-y-2">
+              <div className="flex items-center justify-between gap-3">
+                <div className="min-w-0">
+                  <div className="font-hud text-xs font-bold text-cyan-100 flex items-center gap-1.5">
+                    <Lock className="w-3.5 h-3.5 text-pink-400 shrink-0" />
+                    <span>Voice Isolation &amp; Owner Speaker Verification</span>
+                  </div>
+                  <p className="font-sans text-[11px] text-slate-400 leading-snug mt-0.5">
+                    Near-field speech gate + encrypted on-device voiceprint check reduces background
+                    chatter and prevents other voices from hijacking commands.
+                  </p>
+                </div>
+                <span
+                  className={`shrink-0 text-[10px] font-bold px-2 py-0.5 rounded border ${
+                    speakerStatus?.enrolled
+                      ? 'border-emerald-500/40 bg-emerald-950/50 text-emerald-300'
+                      : 'border-slate-700 bg-slate-900 text-slate-400'
+                  }`}
+                >
+                  {speakerStatus
+                    ? speakerStatus.enrolled
+                      ? `ENROLLED (${speakerStatus.sampleCount})`
+                      : 'NOT ENROLLED'
+                    : 'NEAR-FIELD GATE'}
+                </span>
+              </div>
+
+              <div className="flex flex-wrap gap-2 font-hud pt-1">
+                <button
+                  type="button"
+                  onClick={() => {
+                    const nextEnabled = !(speakerStatus?.enabled ?? false);
+                    const updated = setNativeSpeakerVerificationConfig({
+                      enabled: nextEnabled,
+                      strictMode: speakerStatus?.strictMode ?? false,
+                    });
+                    if (updated) {
+                      setSpeakerStatus(updated);
+                      setSpeakerNotice(
+                        updated.enabled
+                          ? 'On-device speaker verification enabled.'
+                          : 'On-device speaker verification paused.'
+                      );
+                    } else {
+                      setSpeakerNotice(
+                        'Web near-field speech gate is active; full voiceprint verification runs in the Android APK.'
+                      );
+                    }
+                  }}
+                  className={`px-2.5 py-1.5 rounded-lg border text-[11px] font-bold cursor-pointer ${
+                    speakerStatus?.enabled
+                      ? 'border-emerald-500/50 bg-emerald-950/60 text-emerald-200'
+                      : 'border-slate-700 bg-slate-900 text-slate-300'
+                  }`}
+                >
+                  {speakerStatus?.enabled ? 'VOICEPRINT: ON' : 'VOICEPRINT: OFF'}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const nextStrict = !(speakerStatus?.strictMode ?? false);
+                    const updated = setNativeSpeakerVerificationConfig({
+                      enabled: speakerStatus?.enabled ?? true,
+                      strictMode: nextStrict,
+                    });
+                    if (updated) {
+                      setSpeakerStatus(updated);
+                      setSpeakerNotice(
+                        updated.strictMode
+                          ? 'Strict owner-only voice filtering enabled.'
+                          : 'Balanced speaker verification enabled.'
+                      );
+                    } else {
+                      setSpeakerNotice('Strict speaker verification requires the Android APK.');
+                    }
+                  }}
+                  className={`px-2.5 py-1.5 rounded-lg border text-[11px] font-bold cursor-pointer ${
+                    speakerStatus?.strictMode
+                      ? 'border-pink-500/50 bg-pink-950/60 text-pink-200'
+                      : 'border-slate-700 bg-slate-900 text-slate-300'
+                  }`}
+                >
+                  {speakerStatus?.strictMode ? 'STRICT ISOLATION: ON' : 'STRICT ISOLATION: OFF'}
+                </button>
+                {speakerStatus?.enrolled && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const cleared = clearNativeSpeakerVoiceprint();
+                      if (cleared) {
+                        setSpeakerStatus(getNativeSpeakerVerificationStatus());
+                        setSpeakerNotice('Saved encrypted voiceprint cleared.');
+                      }
+                    }}
+                    className="px-2.5 py-1.5 rounded-lg border border-rose-500/40 bg-rose-950/50 text-rose-200 text-[11px] font-bold cursor-pointer"
+                  >
+                    RESET VOICEPRINT
+                  </button>
+                )}
+              </div>
+
+              {speakerNotice && (
+                <p className="text-[11px] font-sans text-pink-200">{speakerNotice}</p>
+              )}
+            </div>
+          </section>
 
           {/* SECTION 5: GEMINI API KEY (BYOK) & LIVE CONNECTION */}
           <section

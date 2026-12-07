@@ -7,10 +7,12 @@ import android.graphics.Path
 import android.graphics.Rect
 import android.os.Build
 import android.os.Bundle
+import android.view.KeyEvent
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import com.zoni.jarvis.assistant.data.GeminiRepository
 import com.zoni.jarvis.assistant.data.GeminiResult
+import com.zoni.jarvis.assistant.data.ZoniPreferences
 import com.zoni.jarvis.assistant.screen.ScreenCaptureManager
 import org.json.JSONArray
 import org.json.JSONObject
@@ -88,6 +90,40 @@ class ZoniAccessibilityService : AccessibilityService() {
             AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED,
             AccessibilityEvent.TYPE_VIEW_TEXT_CHANGED -> lastWindowContentChangeMs = now
         }
+    }
+
+    private val volumeButtonGestureDetector = VolumeButtonGestureDetector()
+
+    override fun onKeyEvent(event: KeyEvent?): Boolean {
+        event ?: return super.onKeyEvent(event)
+        val keyCode = event.keyCode
+        if (keyCode != KeyEvent.KEYCODE_VOLUME_UP && keyCode != KeyEvent.KEYCODE_VOLUME_DOWN) {
+            return super.onKeyEvent(event)
+        }
+        val prefs = ZoniPreferences(applicationContext)
+        val enabled = prefs.isVolumeButtonGestureEnabledSync()
+        if (!enabled) {
+            return super.onKeyEvent(event)
+        }
+        val gestureType = VolumeButtonGestureType.fromString(prefs.getVolumeButtonGestureTypeSync())
+        val triggered = volumeButtonGestureDetector.onKeyEvent(
+            keyCode = keyCode,
+            action = event.action,
+            repeatCount = event.repeatCount,
+            nowMs = System.currentTimeMillis(),
+            enabled = true,
+            gestureType = gestureType
+        )
+        if (triggered) {
+            // Silently activate Background Command Mode inside ZoniForegroundService
+            // WITHOUT launching MainActivity or full dashboard UI.
+            ZoniForegroundService.activateBackgroundCommandModeFromGesture(
+                context = applicationContext,
+                sourceLabel = "volume_button_${gestureType.wireName}"
+            )
+            return true
+        }
+        return super.onKeyEvent(event)
     }
 
     override fun onInterrupt() {
@@ -1131,6 +1167,70 @@ class ZoniAccessibilityService : AccessibilityService() {
             )
         }
 
+        // Handle explicit YouTube Ad-Skip / Popup-Dismissal or Navigation Tab requests (Home/Shorts/Search/Subscriptions)
+        val wantsSkipAd = hintLower.contains("skip") || hintLower.contains("স্কিপ") || hintLower.contains("स्किप") || hintLower.contains("dismiss")
+        if (wantsSkipAd) {
+            val adCtrl = YouTubeNavigationAndAdEngine.findAdSkipOrPopupDismiss(snapshots)
+            if (adCtrl != null) {
+                val liveNode = nodeMap[adCtrl.node.nodeId]
+                val liveClick = adCtrl.clickableNode?.let { nodeMap[it.nodeId] }
+                val (ok, method) = performSmartClickOnResolvedTarget(liveNode, liveClick, adCtrl.bounds)
+                return AccessibilityActionOutcome(
+                    success = ok,
+                    verified = ok,
+                    actionType = actionTypeName,
+                    activePackage = activePkg,
+                    message = if (ok) "Clicked YouTube \"${adCtrl.label}\" via $method." else "Found \"${adCtrl.label}\", but click was rejected.",
+                    failureReason = if (ok) null else "youtube_click_rejected",
+                    target = adCtrl.label,
+                    executionStatus = if (ok) "youtube_ad_dismissed" else "failed"
+                )
+            }
+        }
+
+        val tabHint = when {
+            hintLower.contains("shorts") || hintLower.contains("শর্টস") || hintLower.contains("शॉर्ट्स") -> "shorts"
+            hintLower == "home" || hintLower.contains("youtube home") || hintLower.contains("হোম") -> "home"
+            hintLower.contains("subscriptions") || hintLower.contains("সাবস্ক্রিপশন") -> "subscriptions"
+            hintLower == "search" || hintLower.contains("youtube search") -> "search"
+            else -> null
+        }
+        if (tabHint != null && titleQuery.isBlank() && index == null) {
+            val tabCtrl = YouTubeNavigationAndAdEngine.findNavigationTab(snapshots, tabHint)
+            if (tabCtrl != null) {
+                val liveNode = nodeMap[tabCtrl.node.nodeId]
+                val liveClick = tabCtrl.clickableNode?.let { nodeMap[it.nodeId] }
+                val preMs = System.currentTimeMillis()
+                val (ok, method) = performSmartClickOnResolvedTarget(liveNode, liveClick, tabCtrl.bounds)
+                val transitioned = ok && waitForUiTransitionEvent(preMs, 900L)
+                return AccessibilityActionOutcome(
+                    success = ok,
+                    verified = transitioned,
+                    actionType = actionTypeName,
+                    activePackage = activePkg,
+                    message = if (ok) "Opened YouTube \"${tabCtrl.label}\" tab via $method." else "Could not tap YouTube \"${tabCtrl.label}\" tab.",
+                    failureReason = if (ok) null else "youtube_click_rejected",
+                    target = tabCtrl.label,
+                    executionStatus = if (transitioned) "youtube_screen_transitioned" else if (ok) "executed" else "failed"
+                )
+            }
+        }
+
+        // Automatically dismiss blocking YouTube promo popups if present before resolving video target
+        YouTubeNavigationAndAdEngine.findAdSkipOrPopupDismiss(snapshots)?.let { popup ->
+            if (popup.kind == "dismiss_popup") {
+                val liveNode = nodeMap[popup.node.nodeId]
+                val liveClick = popup.clickableNode?.let { nodeMap[it.nodeId] }
+                val (dismissed, _) = performSmartClickOnResolvedTarget(liveNode, liveClick, popup.bounds)
+                if (dismissed) {
+                    try { Thread.sleep(320L) } catch (_: InterruptedException) {}
+                    val refreshed = captureNodeSnapshotTree(rootInActiveWindow ?: root)
+                    snapshots = refreshed.first
+                    nodeMap = refreshed.second
+                }
+            }
+        }
+
         var resolution = YouTubeClickEngine.resolveVideoTarget(snapshots, index, targetHint, titleQuery)
 
         // If Play/Pause/Stop overlay controls auto-hid on YouTube watch screen, tap the player surface once to reveal them
@@ -1151,6 +1251,21 @@ class ZoniAccessibilityService : AccessibilityService() {
                     nodeMap = refreshedTree.second
                     resolution = YouTubeClickEngine.resolveVideoTarget(snapshots, index, targetHint, titleQuery)
                 }
+            }
+        }
+
+        // Bounded dynamic scroll-and-find for off-screen YouTube videos when searching by titleQuery
+        if (resolution is YouTubeTargetResolution.NotFound && titleQuery.isNotBlank() && playbackKind == null) {
+            for (attempt in 1..2) {
+                val scrolled = scrollScreenDetailed("down").success
+                if (!scrolled) break
+                try { Thread.sleep(450L) } catch (_: InterruptedException) {}
+                val refreshedRoot = rootInActiveWindow ?: break
+                val refreshedTree = captureNodeSnapshotTree(refreshedRoot)
+                snapshots = refreshedTree.first
+                nodeMap = refreshedTree.second
+                resolution = YouTubeClickEngine.resolveVideoTarget(snapshots, index, targetHint, titleQuery)
+                if (resolution !is YouTubeTargetResolution.NotFound) break
             }
         }
 
@@ -1381,8 +1496,529 @@ class ZoniAccessibilityService : AccessibilityService() {
                 executionStatus = "duplicate_blocked"
             )
         }
-        return tapElementByTextDetailed(targetText, index, skipDedup = true)
+        val directAttempt = tapElementByTextDetailed(targetText, index, skipDedup = true)
             .copy(actionType = "click_visible_element", target = targetText)
+        if (directAttempt.success || directAttempt.failureReason != "element_not_found" || index != null) {
+            return directAttempt
+        }
+        // Bounded scroll-and-find for off-screen visible elements (max 2 scrolls)
+        for (attempt in 1..2) {
+            if (!scrollScreenDetailed("down").success) break
+            try { Thread.sleep(420L) } catch (_: InterruptedException) {}
+            val retryAttempt = tapElementByTextDetailed(targetText, null, skipDedup = true)
+                .copy(actionType = "click_visible_element", target = targetText)
+            if (retryAttempt.success || retryAttempt.failureReason != "element_not_found") {
+                return retryAttempt
+            }
+        }
+        return directAttempt
+    }
+
+    // ========================================================================
+    // PART 2E — WHATSAPP SAFE SINGLE-MESSAGE & SINGLE-CHAT DELETION WORKFLOWS
+    // ========================================================================
+
+    private fun performLongPressOnTarget(
+        liveTarget: AccessibilityNodeInfo?,
+        liveClickable: AccessibilityNodeInfo?,
+        bounds: AccessibleRect
+    ): Pair<Boolean, String> {
+        val nodeToPress = when {
+            liveTarget != null && liveTarget.isLongClickable -> liveTarget
+            liveClickable != null && liveClickable.isLongClickable -> liveClickable
+            else -> {
+                var p = liveTarget?.parent
+                var depth = 0
+                var found: AccessibilityNodeInfo? = null
+                while (p != null && depth < 4) {
+                    if (p.isLongClickable) {
+                        found = p
+                        break
+                    }
+                    p = p.parent
+                    depth++
+                }
+                found
+            }
+        }
+        if (nodeToPress != null) {
+            val ok = try {
+                nodeToPress.performAction(AccessibilityNodeInfo.ACTION_LONG_CLICK)
+            } catch (_: Exception) {
+                false
+            }
+            if (ok) return Pair(true, "accessibility_long_click")
+        }
+        if (bounds.isValidVisible && Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+            val cx = bounds.centerX.toFloat().coerceAtLeast(1f)
+            val cy = bounds.centerY.toFloat().coerceAtLeast(1f)
+            val path = Path().apply { moveTo(cx, cy) }
+            val stroke = GestureDescription.StrokeDescription(path, 0L, 750L)
+            val gesture = GestureDescription.Builder().addStroke(stroke).build()
+            val latch = CountDownLatch(1)
+            val succeeded = AtomicBoolean(false)
+            val dispatched = dispatchGesture(
+                gesture,
+                object : GestureResultCallback() {
+                    override fun onCompleted(gestureDescription: GestureDescription?) {
+                        succeeded.set(true)
+                        latch.countDown()
+                    }
+                    override fun onCancelled(gestureDescription: GestureDescription?) {
+                        succeeded.set(false)
+                        latch.countDown()
+                    }
+                },
+                null
+            )
+            if (dispatched) {
+                try { latch.await(1500L, TimeUnit.MILLISECONDS) } catch (_: InterruptedException) {}
+                if (succeeded.get()) return Pair(true, "bounded_long_press_gesture")
+            }
+        }
+        return Pair(false, "none")
+    }
+
+    /**
+     * Workflow A: Safely delete ONE selected message inside an active WhatsApp conversation.
+     * - Strictly requires user to be inside a conversation (never runs on chat list).
+     * - Verifies exactly 1 message is selected after long-press (blocks multi-select).
+     * - Distinguishes "Delete for me" vs "Delete for everyone" explicitly.
+     * - If `confirmed == false`, stops safely before tapping final delete and returns preview data.
+     */
+    fun deleteSingleWhatsAppMessage(
+        messageQuery: String = "",
+        selectLastMessage: Boolean = false,
+        scope: WhatsAppDeleteScope = WhatsAppDeleteScope.DELETE_FOR_ME,
+        confirmed: Boolean = false
+    ): AccessibilityActionOutcome {
+        val root = rootInActiveWindow ?: return AccessibilityActionOutcome(
+            success = false,
+            verified = false,
+            actionType = "whatsapp_delete_message",
+            activePackage = lastForegroundPackage,
+            message = "No active Android window is accessible to inspect WhatsApp.",
+            failureReason = "no_active_window",
+            executionStatus = "failed"
+        )
+        val activePkg = root.packageName?.toString().orEmpty()
+        checkScreenSafety(root, "whatsapp_delete_message")?.let { return it }
+
+        if (!WhatsAppAutomationValidator.isWhatsAppPackage(activePkg)) {
+            return AccessibilityActionOutcome(
+                success = false,
+                verified = true,
+                actionType = "whatsapp_delete_message",
+                activePackage = activePkg,
+                message = "WhatsApp is not currently open on screen. Please open the target WhatsApp chat first.",
+                failureReason = "whatsapp_not_in_foreground",
+                executionStatus = "whatsapp_not_in_foreground"
+            )
+        }
+
+        val (snapshots, nodeMap) = captureNodeSnapshotTree(root)
+        val resolution = WhatsAppDeletionEngine.resolveSingleMessageBubble(
+            nodes = snapshots,
+            messageQuery = messageQuery,
+            selectLastMessage = selectLastMessage
+        )
+
+        return when (resolution) {
+            is WhatsAppMessageTargetResolution.NotFound -> AccessibilityActionOutcome(
+                success = false,
+                verified = true,
+                actionType = "whatsapp_delete_message",
+                activePackage = activePkg,
+                message = resolution.reason,
+                failureReason = resolution.failureCode,
+                target = messageQuery,
+                executionStatus = resolution.failureCode
+            )
+            is WhatsAppMessageTargetResolution.Ambiguous -> {
+                val arr = JSONArray()
+                resolution.candidates.forEachIndexed { idx, cand ->
+                    arr.put(JSONObject().put("index", idx + 1).put("text", cand.text.take(80)))
+                }
+                AccessibilityActionOutcome(
+                    success = false,
+                    verified = true,
+                    actionType = "whatsapp_delete_message",
+                    activePackage = activePkg,
+                    message = "Multiple visible messages match \"${resolution.query}\". Please specify the exact message so I never delete the wrong one.",
+                    failureReason = "ambiguous_target",
+                    target = resolution.query,
+                    executionStatus = "ambiguous_target",
+                    data = JSONObject().put("candidates", arr)
+                )
+            }
+            is WhatsAppMessageTargetResolution.Matched -> {
+                val targetBubble = resolution.candidate
+                val scopeLabel = if (scope == WhatsAppDeleteScope.DELETE_FOR_EVERYONE) "Delete for everyone" else "Delete for me"
+                if (!confirmed) {
+                    return AccessibilityActionOutcome(
+                        success = true,
+                        verified = true,
+                        actionType = "whatsapp_delete_message",
+                        activePackage = activePkg,
+                        message = "Found single WhatsApp message \"${targetBubble.text.take(80)}\". Please confirm before I execute \"$scopeLabel\".",
+                        target = targetBubble.text.take(80),
+                        executionStatus = "awaiting_confirmation",
+                        data = JSONObject()
+                            .put("messageText", targetBubble.text)
+                            .put("scope", scope.wireName)
+                            .put("scopeLabel", scopeLabel)
+                    )
+                }
+
+                val liveTarget = nodeMap[targetBubble.node.nodeId]
+                val liveClickable = targetBubble.longClickableNode?.let { nodeMap[it.nodeId] }
+                val (pressed, pressMethod) = performLongPressOnTarget(liveTarget, liveClickable, targetBubble.bounds)
+                if (!pressed) {
+                    return AccessibilityActionOutcome(
+                        success = false,
+                        verified = false,
+                        actionType = "whatsapp_delete_message",
+                        activePackage = activePkg,
+                        message = "Located the message bubble, but long-press selection could not be dispatched.",
+                        failureReason = "long_press_failed",
+                        target = targetBubble.text.take(80),
+                        executionStatus = "failed"
+                    )
+                }
+                try { Thread.sleep(450L) } catch (_: InterruptedException) {}
+
+                val afterSelectRoot = rootInActiveWindow ?: root
+                val (afterSelectSnapshots, afterSelectMap) = captureNodeSnapshotTree(afterSelectRoot)
+                if (!WhatsAppDeletionEngine.verifySingleSelectionActive(afterSelectSnapshots)) {
+                    performGlobalAction(GLOBAL_ACTION_BACK)
+                    return AccessibilityActionOutcome(
+                        success = false,
+                        verified = true,
+                        actionType = "whatsapp_delete_message",
+                        activePackage = activePkg,
+                        message = "Aborted deletion because WhatsApp did not confirm exactly 1 selected message.",
+                        failureReason = "single_selection_unverified",
+                        target = targetBubble.text.take(80),
+                        executionStatus = "safety_aborted"
+                    )
+                }
+
+                val deleteIcon = WhatsAppDeletionEngine.resolveDeleteActionIcon(afterSelectSnapshots)
+                if (deleteIcon == null) {
+                    performGlobalAction(GLOBAL_ACTION_BACK)
+                    return AccessibilityActionOutcome(
+                        success = false,
+                        verified = true,
+                        actionType = "whatsapp_delete_message",
+                        activePackage = activePkg,
+                        message = "Selected the message, but the Delete icon was not found in WhatsApp's action bar.",
+                        failureReason = "delete_icon_not_found",
+                        target = targetBubble.text.take(80),
+                        executionStatus = "failed"
+                    )
+                }
+
+                val liveDeleteIcon = afterSelectMap[deleteIcon.nodeId]
+                val (tappedDelete, _) = performSmartClickOnResolvedTarget(liveDeleteIcon, liveDeleteIcon, deleteIcon.bounds)
+                if (!tappedDelete) {
+                    performGlobalAction(GLOBAL_ACTION_BACK)
+                    return AccessibilityActionOutcome(
+                        success = false,
+                        verified = false,
+                        actionType = "whatsapp_delete_message",
+                        activePackage = activePkg,
+                        message = "Could not tap WhatsApp's Delete action icon.",
+                        failureReason = "delete_icon_click_failed",
+                        target = targetBubble.text.take(80),
+                        executionStatus = "failed"
+                    )
+                }
+                try { Thread.sleep(480L) } catch (_: InterruptedException) {}
+
+                val dialogRoot = rootInActiveWindow ?: root
+                val (dialogSnapshots, dialogMap) = captureNodeSnapshotTree(dialogRoot)
+                val choice = WhatsAppDeletionEngine.resolveMessageDeleteDialogOption(dialogSnapshots, scope)
+                if (choice == null) {
+                    performGlobalAction(GLOBAL_ACTION_BACK)
+                    return AccessibilityActionOutcome(
+                        success = false,
+                        verified = true,
+                        actionType = "whatsapp_delete_message",
+                        activePackage = activePkg,
+                        message = "WhatsApp did not show the \"$scopeLabel\" option in the confirmation dialog (e.g., Delete for everyone may have expired or this is an incoming message). Aborted safely.",
+                        failureReason = "delete_scope_unavailable",
+                        target = targetBubble.text.take(80),
+                        executionStatus = "scope_unavailable"
+                    )
+                }
+
+                val liveChoice = dialogMap[choice.optionNode.nodeId]
+                val liveChoiceClick = choice.clickableNode?.let { dialogMap[it.nodeId] }
+                val (confirmedTap, _) = performSmartClickOnResolvedTarget(liveChoice, liveChoiceClick, choice.bounds)
+                if (!confirmedTap) {
+                    return AccessibilityActionOutcome(
+                        success = false,
+                        verified = false,
+                        actionType = "whatsapp_delete_message",
+                        activePackage = activePkg,
+                        message = "Found \"$scopeLabel\", but could not click it.",
+                        failureReason = "delete_confirm_click_failed",
+                        target = targetBubble.text.take(80),
+                        executionStatus = "failed"
+                    )
+                }
+                try { Thread.sleep(600L) } catch (_: InterruptedException) {}
+
+                val verifyRoot = rootInActiveWindow
+                val verifySnapshots = if (verifyRoot != null) captureNodeSnapshotTree(verifyRoot).first else emptyList()
+                val verifiedDeleted = WhatsAppDeletionEngine.verifyMessageDeleted(verifySnapshots, targetBubble.text)
+
+                AccessibilityActionOutcome(
+                    success = true,
+                    verified = verifiedDeleted,
+                    actionType = "whatsapp_delete_message",
+                    activePackage = activePkg,
+                    message = if (verifiedDeleted) {
+                        "Deleted single WhatsApp message (\"${targetBubble.text.take(60)}\") using $scopeLabel and verified removal."
+                    } else {
+                        "Tapped \"$scopeLabel\" ($pressMethod), but could not confirm visually that the message disappeared."
+                    },
+                    failureReason = if (verifiedDeleted) null else "delete_unverified",
+                    target = targetBubble.text.take(60),
+                    executionStatus = if (verifiedDeleted) "whatsapp_message_deleted_verified" else "whatsapp_delete_unverified",
+                    data = JSONObject()
+                        .put("scope", scope.wireName)
+                        .put("scopeLabel", scopeLabel)
+                        .put("messageText", targetBubble.text)
+                )
+            }
+        }
+    }
+
+    /**
+     * Workflow B: Safely delete ONE selected conversation from WhatsApp's Chats list.
+     * - Strictly verifies WhatsApp is on the Chats list (never confuses with single-message delete).
+     * - Verifies exact unambiguous chat row + exactly 1 selected row after long-press.
+     * - Requires explicit `confirmed == true` before tapping final Delete Chat confirmation.
+     */
+    fun deleteWhatsAppConversation(
+        contactName: String,
+        confirmed: Boolean = false
+    ): AccessibilityActionOutcome {
+        val cleanName = contactName.trim()
+        if (cleanName.isEmpty()) {
+            return AccessibilityActionOutcome(
+                success = false,
+                verified = false,
+                actionType = "whatsapp_delete_chat",
+                message = "Please specify the exact WhatsApp conversation name to delete.",
+                failureReason = "missing_contact_name",
+                executionStatus = "missing_argument"
+            )
+        }
+        val root = rootInActiveWindow ?: return AccessibilityActionOutcome(
+            success = false,
+            verified = false,
+            actionType = "whatsapp_delete_chat",
+            activePackage = lastForegroundPackage,
+            message = "No active Android window is accessible to inspect WhatsApp.",
+            failureReason = "no_active_window",
+            target = cleanName,
+            executionStatus = "failed"
+        )
+        val activePkg = root.packageName?.toString().orEmpty()
+        checkScreenSafety(root, "whatsapp_delete_chat")?.let { return it }
+
+        if (!WhatsAppAutomationValidator.isWhatsAppPackage(activePkg)) {
+            return AccessibilityActionOutcome(
+                success = false,
+                verified = true,
+                actionType = "whatsapp_delete_chat",
+                activePackage = activePkg,
+                message = "WhatsApp is not currently open on screen. Please open WhatsApp Chats list first.",
+                failureReason = "whatsapp_not_in_foreground",
+                target = cleanName,
+                executionStatus = "whatsapp_not_in_foreground"
+            )
+        }
+
+        val (snapshots, nodeMap) = captureNodeSnapshotTree(root)
+        if (!WhatsAppDeletionEngine.isOnChatListScreen(snapshots)) {
+            return AccessibilityActionOutcome(
+                success = false,
+                verified = true,
+                actionType = "whatsapp_delete_chat",
+                activePackage = activePkg,
+                message = "Please navigate to the WhatsApp Chats list before deleting an entire conversation (never confuses single-message delete with chat delete).",
+                failureReason = "not_on_whatsapp_chat_list",
+                target = cleanName,
+                executionStatus = "not_on_whatsapp_chat_list"
+            )
+        }
+
+        val resolution = WhatsAppSmartContactEngine.resolveContactTarget(snapshots, cleanName, null)
+        return when (resolution) {
+            is WhatsAppContactResolution.NotFound -> AccessibilityActionOutcome(
+                success = false,
+                verified = true,
+                actionType = "whatsapp_delete_chat",
+                activePackage = activePkg,
+                message = "Could not find visible WhatsApp conversation \"$cleanName\" on the Chats list.",
+                failureReason = resolution.failureCode,
+                target = cleanName,
+                executionStatus = resolution.failureCode
+            )
+            is WhatsAppContactResolution.Ambiguous -> {
+                val arr = JSONArray()
+                resolution.candidates.forEachIndexed { idx, c ->
+                    arr.put(JSONObject().put("index", idx + 1).put("name", c.displayName))
+                }
+                AccessibilityActionOutcome(
+                    success = false,
+                    verified = true,
+                    actionType = "whatsapp_delete_chat",
+                    activePackage = activePkg,
+                    message = "Multiple WhatsApp chats match \"$cleanName\". Please specify the exact full chat name before deleting.",
+                    failureReason = "ambiguous_target",
+                    target = cleanName,
+                    executionStatus = "ambiguous_target",
+                    data = JSONObject().put("candidates", arr)
+                )
+            }
+            is WhatsAppContactResolution.Matched -> {
+                val row = resolution.candidate
+                if (!confirmed) {
+                    return AccessibilityActionOutcome(
+                        success = true,
+                        verified = true,
+                        actionType = "whatsapp_delete_chat",
+                        activePackage = activePkg,
+                        message = "Found WhatsApp conversation \"${row.displayName}\". Confirm explicitly to delete this entire chat.",
+                        target = row.displayName,
+                        executionStatus = "awaiting_confirmation",
+                        data = JSONObject().put("contactName", row.displayName)
+                    )
+                }
+
+                val liveTarget = nodeMap[row.matchNode.nodeId]
+                val liveClickable = row.clickableNode?.let { nodeMap[it.nodeId] }
+                val (pressed, _) = performLongPressOnTarget(liveTarget, liveClickable, row.bounds)
+                if (!pressed) {
+                    return AccessibilityActionOutcome(
+                        success = false,
+                        verified = false,
+                        actionType = "whatsapp_delete_chat",
+                        activePackage = activePkg,
+                        message = "Could not long-press WhatsApp chat \"${row.displayName}\".",
+                        failureReason = "long_press_failed",
+                        target = row.displayName,
+                        executionStatus = "failed"
+                    )
+                }
+                try { Thread.sleep(450L) } catch (_: InterruptedException) {}
+
+                val afterSelectRoot = rootInActiveWindow ?: root
+                val (afterSelectSnapshots, afterSelectMap) = captureNodeSnapshotTree(afterSelectRoot)
+                if (!WhatsAppDeletionEngine.verifySingleSelectionActive(afterSelectSnapshots)) {
+                    performGlobalAction(GLOBAL_ACTION_BACK)
+                    return AccessibilityActionOutcome(
+                        success = false,
+                        verified = true,
+                        actionType = "whatsapp_delete_chat",
+                        activePackage = activePkg,
+                        message = "Aborted chat deletion because WhatsApp did not confirm exactly 1 selected conversation.",
+                        failureReason = "single_selection_unverified",
+                        target = row.displayName,
+                        executionStatus = "safety_aborted"
+                    )
+                }
+
+                val deleteIcon = WhatsAppDeletionEngine.resolveDeleteActionIcon(afterSelectSnapshots)
+                if (deleteIcon == null) {
+                    performGlobalAction(GLOBAL_ACTION_BACK)
+                    return AccessibilityActionOutcome(
+                        success = false,
+                        verified = true,
+                        actionType = "whatsapp_delete_chat",
+                        activePackage = activePkg,
+                        message = "Delete chat icon was not visible in WhatsApp's action bar.",
+                        failureReason = "delete_icon_not_found",
+                        target = row.displayName,
+                        executionStatus = "failed"
+                    )
+                }
+
+                val liveIcon = afterSelectMap[deleteIcon.nodeId]
+                val (tappedIcon, _) = performSmartClickOnResolvedTarget(liveIcon, liveIcon, deleteIcon.bounds)
+                if (!tappedIcon) {
+                    performGlobalAction(GLOBAL_ACTION_BACK)
+                    return AccessibilityActionOutcome(
+                        success = false,
+                        verified = false,
+                        actionType = "whatsapp_delete_chat",
+                        activePackage = activePkg,
+                        message = "Could not tap Delete chat icon in WhatsApp.",
+                        failureReason = "delete_icon_click_failed",
+                        target = row.displayName,
+                        executionStatus = "failed"
+                    )
+                }
+                try { Thread.sleep(480L) } catch (_: InterruptedException) {}
+
+                val dialogRoot = rootInActiveWindow ?: root
+                val (dialogSnapshots, dialogMap) = captureNodeSnapshotTree(dialogRoot)
+                val confirmBtn = WhatsAppDeletionEngine.resolveChatDeleteConfirmButton(dialogSnapshots)
+                if (confirmBtn == null) {
+                    performGlobalAction(GLOBAL_ACTION_BACK)
+                    return AccessibilityActionOutcome(
+                        success = false,
+                        verified = true,
+                        actionType = "whatsapp_delete_chat",
+                        activePackage = activePkg,
+                        message = "Chat deletion confirmation button was not found safely. Aborted without deleting.",
+                        failureReason = "delete_confirm_not_found",
+                        target = row.displayName,
+                        executionStatus = "safety_aborted"
+                    )
+                }
+
+                val liveConfirm = dialogMap[confirmBtn.nodeId]
+                val (confirmedTap, _) = performSmartClickOnResolvedTarget(liveConfirm, liveConfirm, confirmBtn.bounds)
+                if (!confirmedTap) {
+                    return AccessibilityActionOutcome(
+                        success = false,
+                        verified = false,
+                        actionType = "whatsapp_delete_chat",
+                        activePackage = activePkg,
+                        message = "Found Delete Chat confirmation button, but click did not succeed.",
+                        failureReason = "delete_confirm_click_failed",
+                        target = row.displayName,
+                        executionStatus = "failed"
+                    )
+                }
+                try { Thread.sleep(650L) } catch (_: InterruptedException) {}
+
+                val verifyRoot = rootInActiveWindow
+                val verifySnapshots = if (verifyRoot != null) captureNodeSnapshotTree(verifyRoot).first else emptyList()
+                val verifiedDeleted = WhatsAppDeletionEngine.verifyChatDeleted(verifySnapshots, row.displayName)
+
+                AccessibilityActionOutcome(
+                    success = true,
+                    verified = verifiedDeleted,
+                    actionType = "whatsapp_delete_chat",
+                    activePackage = activePkg,
+                    message = if (verifiedDeleted) {
+                        "Deleted WhatsApp conversation \"${row.displayName}\" and verified it is removed from the visible chat list."
+                    } else {
+                        "Tapped Delete Chat for \"${row.displayName}\", but could not verify removal from the chat list."
+                    },
+                    failureReason = if (verifiedDeleted) null else "chat_delete_unverified",
+                    target = row.displayName,
+                    executionStatus = if (verifiedDeleted) "whatsapp_chat_deleted_verified" else "whatsapp_delete_unverified",
+                    data = JSONObject().put("contactName", row.displayName)
+                )
+            }
+        }
     }
 
     // ========================================================================
@@ -2961,6 +3597,40 @@ class ZoniAccessibilityService : AccessibilityService() {
                 expectedMessage = expectedMessage,
                 pendingActionId = pendingActionId
             )
+        }
+
+        fun deleteSingleWhatsAppMessage(
+            messageQuery: String = "",
+            selectLastMessage: Boolean = false,
+            scope: WhatsAppDeleteScope = WhatsAppDeleteScope.DELETE_FOR_ME,
+            confirmed: Boolean = false
+        ): AccessibilityActionOutcome {
+            val svc = instance ?: return AccessibilityActionOutcome(
+                success = false,
+                verified = false,
+                actionType = "whatsapp_delete_message",
+                message = "Zoni Accessibility Service is not enabled. Enable it in Android Accessibility Settings to manage WhatsApp messages.",
+                failureReason = "accessibility_service_disabled",
+                target = messageQuery,
+                executionStatus = "permission_missing"
+            )
+            return svc.deleteSingleWhatsAppMessage(messageQuery, selectLastMessage, scope, confirmed)
+        }
+
+        fun deleteWhatsAppConversation(
+            contactName: String,
+            confirmed: Boolean = false
+        ): AccessibilityActionOutcome {
+            val svc = instance ?: return AccessibilityActionOutcome(
+                success = false,
+                verified = false,
+                actionType = "whatsapp_delete_chat",
+                message = "Zoni Accessibility Service is not enabled. Enable it in Android Accessibility Settings to manage WhatsApp conversations.",
+                failureReason = "accessibility_service_disabled",
+                target = contactName,
+                executionStatus = "permission_missing"
+            )
+            return svc.deleteWhatsAppConversation(contactName, confirmed)
         }
 
         fun sendApprovedAppChatMessage(

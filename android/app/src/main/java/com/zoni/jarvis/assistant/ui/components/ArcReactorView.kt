@@ -51,7 +51,6 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.zoni.jarvis.assistant.domain.AssistantState
 import com.zoni.jarvis.assistant.domain.CompanionMode
-import com.zoni.jarvis.assistant.service.BackgroundCommandPolicy
 import com.zoni.jarvis.assistant.ui.theme.ZoniColors
 import com.zoni.jarvis.assistant.wakeword.VoiceLifecycleState
 import com.zoni.jarvis.assistant.wakeword.WakeDiagnosticStage
@@ -335,11 +334,8 @@ fun ArcReactorView(
                             ZoniColors.Amber950.copy(alpha = 0.65f),
                             Icons.Default.Mic
                         )
-                        snap != null && (
-                            snap.diagnosticStage == WakeDiagnosticStage.GREETING_STARTED.name ||
-                                (snap.backgroundServiceRunning && snap.voiceState == VoiceLifecycleState.SPEAKING)
-                            ) -> Quadruple(
-                            "WAKE GREETING: \"${BackgroundCommandPolicy.WAKE_RESPONSE_PHRASE}\"",
+                        snap != null && snap.backgroundServiceRunning && snap.voiceState == VoiceLifecycleState.SPEAKING -> Quadruple(
+                            "ASSISTANT RESPONDING",
                             ZoniColors.Cyan300,
                             ZoniColors.Cyan950.copy(alpha = 0.7f),
                             Icons.AutoMirrored.Filled.VolumeUp

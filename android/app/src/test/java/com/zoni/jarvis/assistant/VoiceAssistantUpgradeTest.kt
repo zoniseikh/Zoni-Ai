@@ -131,7 +131,9 @@ class VoiceAssistantUpgradeTest {
             "Johnny", "johnny", "JOHN-NY",
             "জনি", "জনী",
             "Hey Johnny", "hey johnny",
-            "হে জনি", "হে জনী", "হেই জনি"
+            "হে জনি", "হে জনী", "হেই জনি",
+            "Zoni", "Hey Zoni", "জোনি", "হে জোনি",
+            "Joni", "Hey Joni", "Johny", "Hey Johny", "Zony", "Hey Zony"
         )
         for (phrase in bnVariants) {
             val res = WakeWordMatcher.evaluateCandidate(phrase, recognizerConfidence = 0.92f, config = cfg)
@@ -142,7 +144,7 @@ class VoiceAssistantUpgradeTest {
         assertTrue(withCmd.matched)
         assertEquals("টর্চ জ্বালাও", withCmd.remainingCommand)
 
-        val falseWords = listOf("Zoni", "জোনি", "Hey Zoni", "zone", "sony", "sunny", "money", "phone", "hello world")
+        val falseWords = listOf("zone", "sony", "sunny", "money", "phone", "hello world", "journey", "honey")
         for (word in falseWords) {
             val res = WakeWordMatcher.evaluateCandidate(word, recognizerConfidence = 0.95f, config = cfg)
             assertFalse("Expected strict rejection for '$word'", res.matched)

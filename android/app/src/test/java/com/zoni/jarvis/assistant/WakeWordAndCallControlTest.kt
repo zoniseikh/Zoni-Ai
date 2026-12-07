@@ -6,7 +6,8 @@ import com.zoni.jarvis.assistant.domain.CommandDispatcher
 import com.zoni.jarvis.assistant.domain.VoiceCommand
 import com.zoni.jarvis.assistant.wakeword.AcousticWakeGate
 import com.zoni.jarvis.assistant.wakeword.VoiceLifecycleState
-import com.zoni.jarvis.assistant.wakeword.WakeWordAliasIds
+import com.zoni.jarvis.assistant.wakeword.WakeListeningMode
+import com.zoni.jarvis.assistant.wakeword.WakeListeningStrategyPolicy
 import com.zoni.jarvis.assistant.wakeword.WakeWordConfig
 import com.zoni.jarvis.assistant.wakeword.WakeWordMatcher
 import org.junit.Assert.assertEquals
@@ -20,7 +21,7 @@ import kotlin.math.sin
 
 /**
  * Pure JVM unit tests for:
- * 1. On-Device JARVIS-style Wake Word Matcher ("Johnny" / "জনি" / "Hey Johnny" / "হে জনি", alias toggles, false-trigger rejection, cooldown, wake stripping)
+ * 1. On-Device Wake Word Matcher (single configurable wake phrase, false-trigger rejection, cooldown, wake stripping)
  * 2. On-Device Stage-1 AcousticWakeGate (silence rejection, wake burst detection, long monologue rejection)
  * 3. Unified 13-State VoiceLifecycleState
  * 4. Incoming & Active Phone Call Control parsing and action allowlist validation
@@ -30,89 +31,78 @@ class WakeWordAndCallControlTest {
     private val dispatcher = CommandDispatcher()
 
     @Test
-    fun wakeWordMatcherAcceptsDefaultJohnnyPrimaryAndSecondaryAliases() {
+    fun wakeWordMatcherAcceptsConfiguredEnglishAndBengaliWakePhrase() {
         val en = WakeWordMatcher.evaluateCandidate("Johnny", 0.92f)
         assertTrue(en.matched)
         assertTrue(en.confidence >= 0.72f)
-        assertEquals(WakeWordAliasIds.JOHNNY_EN, en.matchedAliasId)
         assertEquals("", en.remainingCommand)
 
         val enLower = WakeWordMatcher.evaluateCandidate("johnny", 0.90f)
         assertTrue(enLower.matched)
-        assertEquals(WakeWordAliasIds.JOHNNY_EN, enLower.matchedAliasId)
 
         val enHyphen = WakeWordMatcher.evaluateCandidate("JOHN-NY", 0.90f)
         assertTrue("Expected JOHN-NY to normalize to johnny", enHyphen.matched)
-        assertEquals(WakeWordAliasIds.JOHNNY_EN, enHyphen.matchedAliasId)
-
-        val bn = WakeWordMatcher.evaluateCandidate("জনি", 0.90f)
-        assertTrue(bn.matched)
-        assertEquals(WakeWordAliasIds.JOHNNY_BN, bn.matchedAliasId)
-        assertEquals("", bn.remainingCommand)
-
-        val bnLong = WakeWordMatcher.evaluateCandidate("জনী", 0.90f)
-        assertTrue(bnLong.matched)
-        assertEquals(WakeWordAliasIds.JOHNNY_BN, bnLong.matchedAliasId)
-
-        val bnWithCmd = WakeWordMatcher.evaluateCandidate("জনি, ইউটিউব খোলো", 0.90f)
-        assertTrue(bnWithCmd.matched)
-        assertEquals("ইউটিউব খোলো", bnWithCmd.remainingCommand)
 
         val heyEn = WakeWordMatcher.evaluateCandidate("Hey Johnny", 0.92f)
         assertTrue(heyEn.matched)
-        assertEquals(WakeWordAliasIds.HEY_JOHNNY_EN, heyEn.matchedAliasId)
         assertEquals("", heyEn.remainingCommand)
 
         val heyEnLower = WakeWordMatcher.evaluateCandidate("hey johnny open WhatsApp", 0.92f)
         assertTrue(heyEnLower.matched)
-        assertEquals(WakeWordAliasIds.HEY_JOHNNY_EN, heyEnLower.matchedAliasId)
         assertEquals("open whatsapp", heyEnLower.remainingCommand)
 
-        val heyBn = WakeWordMatcher.evaluateCandidate("হে জনি", 0.92f)
+        val bnConfig = WakeWordConfig(wakePhrase = "জনি")
+        val bn = WakeWordMatcher.evaluateCandidate("জনি", 0.90f, bnConfig)
+        assertTrue(bn.matched)
+        assertEquals("", bn.remainingCommand)
+
+        val bnWithCmd = WakeWordMatcher.evaluateCandidate("জনি, ইউটিউব খোলো", 0.90f, bnConfig)
+        assertTrue(bnWithCmd.matched)
+        assertEquals("ইউটিউব খোলো", bnWithCmd.remainingCommand)
+
+        val heyBn = WakeWordMatcher.evaluateCandidate("হে জনি", 0.92f, bnConfig)
         assertTrue(heyBn.matched)
-        assertEquals(WakeWordAliasIds.HEY_JOHNNY_BN, heyBn.matchedAliasId)
         assertEquals("", heyBn.remainingCommand)
 
-        val heyBnWithCmd = WakeWordMatcher.evaluateCandidate("হে জনি, টর্চ জ্বালাও", 0.92f)
+        val heyBnWithCmd = WakeWordMatcher.evaluateCandidate("হে জনি, টর্চ জ্বালাও", 0.92f, bnConfig)
         assertTrue(heyBnWithCmd.matched)
-        assertEquals(WakeWordAliasIds.HEY_JOHNNY_BN, heyBnWithCmd.matchedAliasId)
         assertEquals("টর্চ জ্বালাও", heyBnWithCmd.remainingCommand)
     }
 
     @Test
-    fun wakeWordMatcherRespectsIndividualAliasToggles() {
-        val withoutHeyEn = WakeWordConfig(
-            enabledAliases = setOf(
-                WakeWordAliasIds.JOHNNY_EN,
-                WakeWordAliasIds.JOHNNY_BN,
-                WakeWordAliasIds.HEY_JOHNNY_BN
-            )
+    fun wakeWordMatcherAcceptsAllJohnnyZoniAndPhoneticVariationsIndependently() {
+        val supportedPhrases = listOf(
+            "Hey Johnny", "Johnny", "hey johnny",
+            "Hey Zoni", "Zoni", "hey zoni",
+            "Hey Joni", "Joni",
+            "Hey Johny", "Johny",
+            "Hey Zony", "Zony",
+            "জনি", "হে জনি", "হেই জনি",
+            "জোনি", "জোনী", "হে জোনি", "হেই জোনি"
         )
-        assertFalse(WakeWordMatcher.evaluateCandidate("Hey Johnny", 0.95f, withoutHeyEn).matched)
-        assertTrue(WakeWordMatcher.evaluateCandidate("Johnny", 0.95f, withoutHeyEn).matched)
-        assertTrue(WakeWordMatcher.evaluateCandidate("জনি", 0.95f, withoutHeyEn).matched)
-        assertTrue(WakeWordMatcher.evaluateCandidate("হে জনি", 0.95f, withoutHeyEn).matched)
+        for (phrase in supportedPhrases) {
+            val res = WakeWordMatcher.evaluateCandidate(phrase, 0.92f)
+            assertTrue("Expected '$phrase' to match (rejected: ${res.rejectedReason})", res.matched)
+            assertEquals("", res.remainingCommand)
+        }
 
-        val allDisabled = WakeWordConfig(enabledAliases = emptySet())
-        val disabledRes = WakeWordMatcher.evaluateCandidate("Johnny", 0.95f, allDisabled)
-        assertFalse(disabledRes.matched)
-        assertEquals("all_aliases_disabled", disabledRes.rejectedReason)
+        val inlineCmd = WakeWordMatcher.evaluateCandidate("Hey Johnny, what time is it?", 0.94f)
+        assertTrue(inlineCmd.matched)
+        assertEquals("what time is it", inlineCmd.remainingCommand)
+
+        val inlineZoniCmd = WakeWordMatcher.evaluateCandidate("Hey Zoni open YouTube", 0.94f)
+        assertTrue(inlineZoniCmd.matched)
+        assertEquals("open youtube", inlineZoniCmd.remainingCommand)
     }
 
     @Test
-    fun wakeWordMatcherRejectsZoniUnrelatedSpeechLowConfidenceAndCooldownDuplicates() {
+    fun wakeWordMatcherRejectsUnrelatedSpeechLowConfidenceAndCooldownDuplicates() {
         val unrelatedAndConfusable = listOf(
             "Hello how are you today",
             "What is the weather in Dhaka",
             "তুমি কেমন আছো",
             "আজকের খবর বলো",
             "Open YouTube please",
-            "Zoni",
-            "zoni",
-            "জোনি",
-            "জোনী",
-            "Hey Zoni",
-            "Hey Zoni open YouTube",
             "soni",
             "sooni",
             "zone",
@@ -166,19 +156,21 @@ class WakeWordAndCallControlTest {
         val customConfig = WakeWordConfig(wakePhrase = "Jarvis")
         assertTrue(WakeWordMatcher.evaluateCandidate("Jarvis", 0.95f, customConfig).matched)
         assertFalse(WakeWordMatcher.evaluateCandidate("Johnny", 0.95f, customConfig).matched)
+        assertFalse(WakeWordMatcher.evaluateCandidate("Zoni", 0.95f, customConfig).matched)
 
         val explicitZoniConfig = WakeWordConfig(wakePhrase = "Zoni")
         assertTrue(WakeWordMatcher.evaluateCandidate("Zoni", 0.95f, explicitZoniConfig).matched)
-        assertFalse(WakeWordMatcher.evaluateCandidate("Johnny", 0.95f, explicitZoniConfig).matched)
+        assertTrue(WakeWordMatcher.evaluateCandidate("Hey Johnny", 0.95f, explicitZoniConfig).matched)
 
         // Bare wake phrase strips to empty so it is NEVER executed as an ordinary command
         assertEquals("", WakeWordMatcher.stripWakePhrase("Johnny"))
         assertEquals("", WakeWordMatcher.stripWakePhrase("JOHN-NY"))
-        assertEquals("", WakeWordMatcher.stripWakePhrase("জনি"))
         assertEquals("", WakeWordMatcher.stripWakePhrase("Hey Johnny"))
-        assertEquals("", WakeWordMatcher.stripWakePhrase("হে জনি"))
+        assertEquals("", WakeWordMatcher.stripWakePhrase("Hey Zoni"))
         assertEquals("call mom", WakeWordMatcher.stripWakePhrase("Johnny call mom"))
         assertEquals("call mom", WakeWordMatcher.stripWakePhrase("Hey Johnny call mom"))
+        assertEquals("", WakeWordMatcher.stripWakePhrase("জনি", "জনি"))
+        assertEquals("", WakeWordMatcher.stripWakePhrase("হে জনি", "জনি"))
     }
 
     @Test
@@ -216,8 +208,9 @@ class WakeWordAndCallControlTest {
     }
 
     @Test
-    fun voiceLifecycleStateDeclaresAll13UnifiedStates() {
-        assertEquals(13, VoiceLifecycleState.entries.size)
+    fun voiceLifecycleStateDeclaresAll14UnifiedStates() {
+        assertEquals(14, VoiceLifecycleState.entries.size)
+        assertEquals(VoiceLifecycleState.GREETING, VoiceLifecycleState.fromString("greeting"))
         assertEquals(VoiceLifecycleState.WAKE_WORD_LISTENING, VoiceLifecycleState.fromString("wake_word_listening"))
         assertEquals(VoiceLifecycleState.IDLE, VoiceLifecycleState.fromString("unknown_state"))
     }
@@ -258,19 +251,18 @@ class WakeWordAndCallControlTest {
     fun wakeWordMatcherSupportsRepeatedJohnnyAndBengaliPhrasesWithoutLeakingRemainder() {
         val enRepeat = WakeWordMatcher.evaluateCandidate("Johnny, Johnny", 0.92f)
         assertTrue(enRepeat.matched)
-        assertEquals(WakeWordAliasIds.JOHNNY_EN, enRepeat.matchedAliasId)
         assertEquals("", enRepeat.remainingCommand)
 
         val enRepeatWithCmd = WakeWordMatcher.evaluateCandidate("Johnny Johnny open YouTube", 0.92f)
         assertTrue(enRepeatWithCmd.matched)
         assertEquals("open youtube", enRepeatWithCmd.remainingCommand)
 
-        val bnRepeat = WakeWordMatcher.evaluateCandidate("জনি জনি", 0.92f)
+        val bnConfig = WakeWordConfig(wakePhrase = "জনি")
+        val bnRepeat = WakeWordMatcher.evaluateCandidate("জনি জনি", 0.92f, bnConfig)
         assertTrue(bnRepeat.matched)
-        assertEquals(WakeWordAliasIds.JOHNNY_BN, bnRepeat.matchedAliasId)
         assertEquals("", bnRepeat.remainingCommand)
 
-        val bnRepeatWithCmd = WakeWordMatcher.evaluateCandidate("জনি জনি ইউটিউব খোলো", 0.92f)
+        val bnRepeatWithCmd = WakeWordMatcher.evaluateCandidate("জনি জনি ইউটিউব খোলো", 0.92f, bnConfig)
         assertTrue(bnRepeatWithCmd.matched)
         assertEquals("ইউটিউব খোলো", bnRepeatWithCmd.remainingCommand)
 
@@ -332,5 +324,90 @@ class WakeWordAndCallControlTest {
         assertNotNull(blockedErr)
         assertFalse(blockedErr!!.success)
         assertEquals("action_not_allowlisted", blockedErr.failureReason)
+    }
+
+    @Test
+    fun wakeWordMatcherHandlesPrefixesTyposAndCalibratedSingleWordConfidence() {
+        for (transcript in listOf("Johny", "Jonny", "Hi Johnny", "OK Johnny", "Hey Johnny")) {
+            val res = WakeWordMatcher.evaluateCandidate(transcript, 0.94f)
+            assertTrue("Expected variant '$transcript' to match", res.matched)
+        }
+
+        val bnConfig = WakeWordConfig(wakePhrase = "জনি")
+        for (transcript in listOf("এই জনি", "ও জনি", "হ্যালো জনি", "হে জনি")) {
+            val res = WakeWordMatcher.evaluateCandidate(transcript, 0.90f, bnConfig)
+            assertTrue("Expected Bengali variant '$transcript' to match", res.matched)
+        }
+
+        // Single-word rank-0 confidence calibration rescues realistic 0.42f Android ASR score on configured phrase
+        val calibratedRank0 = WakeListeningStrategyPolicy.calibrateRecognizerConfidence(0.42f, 0)
+        assertEquals(0.52f, calibratedRank0, 0.001f)
+        assertTrue(WakeWordMatcher.evaluateCandidate("জনি", calibratedRank0, bnConfig).matched)
+
+        // Genuinely low confidence (< 0.40f) is NOT lifted and remains rejected
+        val lowScore = WakeListeningStrategyPolicy.calibrateRecognizerConfidence(0.25f, 0)
+        assertEquals(0.25f, lowScore, 0.001f)
+        assertFalse(WakeWordMatcher.evaluateCandidate("johny", lowScore).matched)
+
+        // Missing/zero score defaults to 0.85f
+        assertEquals(0.85f, WakeListeningStrategyPolicy.calibrateRecognizerConfidence(null, 0), 0.001f)
+        assertEquals(0.85f, WakeListeningStrategyPolicy.calibrateRecognizerConfidence(0f, 0), 0.001f)
+
+        // Mode selection policy
+        assertEquals(
+            WakeListeningMode.CONTINUOUS_SPEECH_RECOGNIZER,
+            WakeListeningStrategyPolicy.selectMode(
+                sdkInt = 34,
+                onDeviceRecognizerAvailable = true,
+                audioSourcePipeUnsupported = false,
+                offlineLanguagePackUnavailable = false,
+                preferDirectContinuous = true
+            )
+        )
+        assertEquals(
+            WakeListeningMode.TWO_STAGE_AUDIO_PIPE,
+            WakeListeningStrategyPolicy.selectMode(
+                sdkInt = 34,
+                onDeviceRecognizerAvailable = true,
+                audioSourcePipeUnsupported = false,
+                offlineLanguagePackUnavailable = false,
+                preferDirectContinuous = false
+            )
+        )
+        assertEquals(
+            WakeListeningMode.CONTINUOUS_SPEECH_RECOGNIZER,
+            WakeListeningStrategyPolicy.selectMode(
+                sdkInt = 34,
+                onDeviceRecognizerAvailable = true,
+                audioSourcePipeUnsupported = false,
+                offlineLanguagePackUnavailable = true,
+                preferDirectContinuous = false
+            )
+        )
+    }
+
+    @Test
+    fun acousticWakeGateDetectsSoftArmsLengthVoiceBurst() {
+        val gate = AcousticWakeGate(WakeWordConfig())
+        val frameSize = 320 // 20ms at 16kHz
+        val quietAmbient = ShortArray(frameSize) { 0 }
+        for (i in 0 until 10) {
+            assertFalse(gate.processPcm16Frame(quietAmbient).candidateReady)
+        }
+
+        // Soft arm's-length voice (amplitude ~520 -> RMS ~0.0112, typical when VOICE_RECOGNITION AGC is off)
+        val softVoice = ShortArray(frameSize) { idx ->
+            (sin(2.0 * PI * 380.0 * idx / 16000.0) * 520.0).toInt().toShort()
+        }
+        var triggered = false
+        // 160ms short single-word "জনি" burst (8 frames x 20ms)
+        for (i in 0 until 8) {
+            if (gate.processPcm16Frame(softVoice).candidateReady) triggered = true
+        }
+        // 240ms trailing silence (12 frames x 20ms >= 200ms)
+        for (i in 0 until 12) {
+            if (gate.processPcm16Frame(quietAmbient).candidateReady) triggered = true
+        }
+        assertTrue("Expected soft arm's-length 160ms 'জনি' burst to pass AcousticWakeGate", triggered)
     }
 }

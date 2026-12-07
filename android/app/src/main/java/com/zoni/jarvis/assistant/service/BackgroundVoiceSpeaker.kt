@@ -3,7 +3,9 @@ package com.zoni.jarvis.assistant.service
 import android.content.Context
 import android.media.AudioAttributes
 import android.media.AudioFocusRequest
+import android.media.AudioFormat
 import android.media.AudioManager
+import android.media.AudioTrack
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
@@ -15,13 +17,15 @@ import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.math.PI
+import kotlin.math.sin
 
 /**
  * Lightweight, loudspeaker-safe native Android TextToSpeech speaker for ZoniForegroundService.
  *
- * Used strictly for voice-only background responses (such as the exact Bengali wake response
- * "হ্যাঁ বলো" and verified offline/local action confirmations) with ZERO notifications,
- * ZERO popups, and guaranteed completion callbacks even when the screen is OFF or LOCKED.
+ * Used strictly for voice-only background responses (such as verified offline/local action
+ * confirmations and stop acknowledgements) with ZERO notifications, ZERO popups,
+ * and guaranteed completion callbacks even when the screen is OFF or LOCKED.
  */
 class BackgroundVoiceSpeaker(private val context: Context) {
 
@@ -40,6 +44,12 @@ class BackgroundVoiceSpeaker(private val context: Context) {
 
     @Volatile
     private var isReleased: Boolean = false
+
+    @Volatile
+    private var hasBengaliLocale: Boolean = false
+
+    @Volatile
+    private var activeLocaleTag: String = "bn-BD"
 
     private data class QueuedSpeakRequest(
         val text: String,
@@ -117,6 +127,73 @@ class BackgroundVoiceSpeaker(private val context: Context) {
     }
 
     /**
+     * Plays a subtle, soft dual-tone activation chime (~120ms) on Android's Assistant sonification
+     * stream without blocking the caller or holding microphone focus. Safe on all Android versions.
+     */
+    fun playActivationChime() {
+        if (isReleased) return
+        Thread({
+            var track: AudioTrack? = null
+            try {
+                val sampleRate = 24000
+                val noteSamples = (sampleRate * 0.055).toInt() // 55ms per note -> 110ms total
+                val totalSamples = noteSamples * 2
+                val pcm = ShortArray(totalSamples)
+                for (i in 0 until totalSamples) {
+                    val inSecondNote = i >= noteSamples
+                    val localIdx = if (inSecondNote) i - noteSamples else i
+                    val freq = if (inSecondNote) 880.0 else 660.0
+                    val progress = localIdx.toDouble() / noteSamples.toDouble()
+                    val envelope = sin(PI * progress)
+                    val sample = sin(2.0 * PI * freq * localIdx / sampleRate) * envelope * 0.18 * Short.MAX_VALUE
+                    pcm[i] = sample.toInt().coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt()).toShort()
+                }
+
+                val attrs = AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_ASSISTANT)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                    .build()
+                val format = AudioFormat.Builder()
+                    .setSampleRate(sampleRate)
+                    .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                    .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
+                    .build()
+                val bufBytes = maxOf(
+                    totalSamples * 2,
+                    AudioTrack.getMinBufferSize(
+                        sampleRate,
+                        AudioFormat.CHANNEL_OUT_MONO,
+                        AudioFormat.ENCODING_PCM_16BIT
+                    ).coerceAtLeast(totalSamples * 2)
+                )
+                track = AudioTrack.Builder()
+                    .setAudioAttributes(attrs)
+                    .setAudioFormat(format)
+                    .setBufferSizeInBytes(bufBytes)
+                    .setTransferMode(AudioTrack.MODE_STATIC)
+                    .build()
+                track.write(pcm, 0, pcm.size)
+                track.play()
+                Thread.sleep(135L)
+            } catch (e: Exception) {
+                Log.d(TAG, "Activation chime skipped: ${e.message}")
+            } finally {
+                try {
+                    track?.stop()
+                } catch (_: Exception) {
+                }
+                try {
+                    track?.release()
+                } catch (_: Exception) {
+                }
+            }
+        }, "zoni-wake-chime").apply {
+            isDaemon = true
+            start()
+        }
+    }
+
+    /**
      * Speaks [text] through Android's Assistant speech audio stream (loudspeaker or connected
      * Bluetooth/wired headset) and invokes [onFinished] exactly once after speech ends or on
      * error/timeout, so callers never hang waiting for audio completion.
@@ -137,9 +214,9 @@ class BackgroundVoiceSpeaker(private val context: Context) {
     }
 
     /**
-     * Speaks [text] and reports exact playback start (`onPlaybackStarted`) for real
-     * wake-to-greeting latency measurement, plus honest completion (`played = true` only on
-     * verified `UtteranceProgressListener.onDone`, otherwise `played = false` with reason).
+     * Speaks [text] and reports playback start (`onPlaybackStarted`) plus honest completion
+     * (`played = true` only on verified `UtteranceProgressListener.onDone`, otherwise
+     * `played = false` with reason).
      */
     fun speakWithStatus(
         text: String,
@@ -288,11 +365,15 @@ class BackgroundVoiceSpeaker(private val context: Context) {
                 val res = engine.isLanguageAvailable(loc)
                 if (res != TextToSpeech.LANG_MISSING_DATA && res != TextToSpeech.LANG_NOT_SUPPORTED) {
                     engine.language = loc
+                    hasBengaliLocale = loc.language.equals("bn", ignoreCase = true)
+                    activeLocaleTag = loc.toLanguageTag()
                     return
                 }
             } catch (_: Exception) {
             }
         }
+        hasBengaliLocale = false
+        activeLocaleTag = Locale.getDefault().toLanguageTag()
     }
 
     private fun speakNowInternal(
@@ -326,6 +407,9 @@ class BackgroundVoiceSpeaker(private val context: Context) {
             if (preferredLocale != null) {
                 selectBestLanguage(engine, preferredLocale)
             }
+            val streamVol = try { audioManager?.getStreamVolume(AudioManager.STREAM_MUSIC) ?: -1 } catch (_: Exception) { -1 }
+            val maxVol = try { audioManager?.getStreamMaxVolume(AudioManager.STREAM_MUSIC) ?: -1 } catch (_: Exception) { -1 }
+            Log.i(TAG, "Speaking utterance id=$utteranceId locale=$activeLocaleTag hasBn=$hasBengaliLocale musicVol=$streamVol/$maxVol")
             val params = Bundle().apply {
                 putFloat(TextToSpeech.Engine.KEY_PARAM_VOLUME, 1.0f)
             }
@@ -381,5 +465,14 @@ class BackgroundVoiceSpeaker(private val context: Context) {
         private const val TAG = "BackgroundVoiceSpeaker"
         private const val INIT_TIMEOUT_MS = 2200L
         private const val DEFAULT_UTTERANCE_TIMEOUT_MS = 4500L
+
+        fun localizedWakeGreeting(languageCode: String): Pair<String, Locale> {
+            val clean = languageCode.trim().lowercase(Locale.US)
+            return when {
+                clean.startsWith("bn") -> "হ্যাঁ বলো" to Locale("bn", "BD")
+                clean.startsWith("hi") -> "हाँ, बताइए" to Locale("hi", "IN")
+                else -> "Yes, tell me" to Locale.US
+            }
+        }
     }
 }

@@ -24,6 +24,14 @@ import {
 } from './src/utils/assistantActionRegistry.ts';
 import { LiveToolRelayManager } from './src/utils/liveToolRelay.ts';
 import { ALL_VOICE_LIFECYCLE_STATES } from './src/utils/voiceLifecycle.ts';
+import {
+  decodeWmoWeatherCode,
+  buildSevereWeatherAlerts,
+  formatWeatherVoiceReply,
+  type LiveWeatherReport,
+  type WeatherDayForecast,
+  type WeatherIntentScope,
+} from './src/utils/weatherService.ts';
 
 const ZONI_ASSISTANT_TOOLS: FunctionDeclaration[] = ASSISTANT_TOOL_SPECS.map((spec) => {
   const properties: Record<string, any> = {};
@@ -218,7 +226,8 @@ const buildSystemInstruction = (
   mode: string = 'romantic',
   nickname: string = 'Boss',
   explicitLocation?: string,
-  lang: string = 'bn-BD'
+  lang: string = 'bn-BD',
+  strictAnswerMode: boolean = true
 ) => {
   const istLive = getLiveTimeInfo(DEFAULT_TIMEZONE);
   let specificLocationInfo = '';
@@ -332,6 +341,16 @@ CRITICAL TOOL RULES:
 
 IMPORTANT GUIDELINES FOR SPOKEN VOICE:
 - Keep spoken text natural, conversational, and rhythmically spoken.
+- PHONE NUMBER SPEAKING RULE (CRITICAL): Whenever speaking a phone number (e.g., "+91 9876543210" or "+8801711223344"), NEVER pronounce "+91", "Plus Nine One", or unnecessarily repeat country codes. Speak ONLY the local digits cleanly grouped (Bengali example: "নম্বর ৯৮৭৬৫ ৪৩২১০।", English example: "Number 98765 43210.").
+${
+  strictAnswerMode
+    ? `- STRICT ANSWER MODE (ACTIVE BY DEFAULT):
+  * Give ONLY the direct, concise answer to the user's exact question or action result.
+  * NEVER add unnecessary filler, long introductions, or unrelated follow-up suggestions ("Would you like me to...", "Let me know if you need...").
+  * NEVER repeat the user's question back.
+  * Stop speaking immediately after giving the direct answer.`
+    : '- Conversational Companion Mode is enabled: you may add warm, concise companion commentary.'
+}
 - Never break character: You are Zoni AI, created by Zoni Seikh, his devoted Jarvis-style AI girlfriend & mobile assistant.`;
 };
 
@@ -493,6 +512,8 @@ app.post('/api/screen/analyze', async (req: Request, res: Response) => {
       question = '',
       lang = 'bn-BD',
       affectionName = 'Boss',
+      strictAnswerMode = true,
+      includeDetectedElements = false,
     } = req.body || {};
 
     const cleanImage = typeof imageBase64 === 'string' ? imageBase64.replace(/^data:image\/[a-z+]+;base64,/i, '').trim() : '';
@@ -511,13 +532,17 @@ app.post('/api/screen/analyze', async (req: Request, res: Response) => {
       });
     }
 
-    const ai = getGeminiClient();
+    const headerKey = typeof req.headers['x-gemini-api-key'] === 'string' ? req.headers['x-gemini-api-key'].trim() : '';
+    const ai = headerKey
+      ? new GoogleGenAI({ apiKey: headerKey, httpOptions: { headers: { 'User-Agent': 'aistudio-build' } } })
+      : getGeminiClient();
+
     const langInstruction =
       lang === 'bn-BD'
-        ? `Respond in clear, warm, natural Bangladeshi Bengali addressing the user as "${affectionName}".`
+        ? `Respond in clear, natural Bangladeshi Bengali.`
         : lang === 'hi-IN'
-        ? `Respond in clear, warm Hindi/Hinglish addressing the user as "${affectionName}".`
-        : `Respond in clear, warm, concise English addressing the user as "${affectionName}".`;
+        ? `Respond in clear, natural Hindi/Hinglish.`
+        : `Respond in clear, concise English.`;
 
     const parts: any[] = [];
     if (cleanImage) {
@@ -529,32 +554,202 @@ app.post('/api/screen/analyze', async (req: Request, res: Response) => {
       });
     }
     const promptLines = [
-      `You are Zoni AI helping the user understand their current Android phone screen.`,
+      `You are Zoni AI analyzing a user-authorized screenshot.`,
       langInstruction,
-      `Do NOT fabricate anything not visible on screen. Never read or repeat passwords or sensitive tokens if present. Keep the explanation concise and voice-friendly (2–5 short sentences unless the user asked for full reading).`,
+      strictAnswerMode
+        ? `STRICT ANSWER MODE: Answer the user's question directly in 1–3 concise sentences with zero filler or unrelated suggestions.`
+        : `Keep the explanation concise and voice-friendly (2–4 short sentences).`,
+      `Do NOT fabricate anything not visible on screen. Never read or repeat passwords, PINs, OTPs, or sensitive banking details.`,
       `User question: ${cleanQuestion}`,
     ];
     if (cleanText) {
       promptLines.push(`Visible UI text extracted via Accessibility:\n${cleanText}`);
+    }
+    if (includeDetectedElements) {
+      promptLines.push(
+        `Return JSON with two keys: "explanation" (string answering the question concisely) and "detectedElements" (array of up to 8 short visible clickable button/tab labels seen on screen).`
+      );
     }
     parts.push({ text: promptLines.join('\n\n') });
 
     const response = await ai.models.generateContent({
       model: 'gemini-4-hydrogen',
       contents: { parts },
+      ...(includeDetectedElements
+        ? {
+            config: {
+              responseMimeType: 'application/json',
+              responseSchema: {
+                type: Type.OBJECT,
+                properties: {
+                  explanation: { type: Type.STRING },
+                  detectedElements: {
+                    type: Type.ARRAY,
+                    items: { type: Type.STRING },
+                  },
+                },
+                required: ['explanation', 'detectedElements'],
+              },
+            },
+          }
+        : {}),
     });
 
-    const explanation =
-      response.text?.trim() ||
-      (lang === 'bn-BD'
-        ? `${affectionName}, স্ক্রিনের তথ্য বিশ্লেষণ করা হয়েছে কিন্তু স্পষ্ট কোনো লেখা পাওয়া যায়নি।`
-        : `I checked the screen, ${affectionName}, but could not find readable content.`);
+    let explanation = '';
+    let detectedElements: string[] = [];
+    if (includeDetectedElements) {
+      try {
+        const parsed = JSON.parse(response.text || '{}');
+        explanation = typeof parsed.explanation === 'string' ? parsed.explanation.trim() : '';
+        if (Array.isArray(parsed.detectedElements)) {
+          detectedElements = parsed.detectedElements
+            .map((v: unknown) => String(v || '').trim())
+            .filter((v: string) => v.length > 0 && v.length <= 48)
+            .slice(0, 8);
+        }
+      } catch {
+        explanation = response.text?.trim() || '';
+      }
+    } else {
+      explanation = response.text?.trim() || '';
+    }
 
-    res.json({ explanation, lang });
+    if (!explanation) {
+      explanation =
+        lang === 'bn-BD'
+          ? `${affectionName}, স্ক্রিনে স্পষ্ট কোনো লেখা পাওয়া যায়নি।`
+          : `No readable content was detected on the screen.`;
+    }
+
+    res.json({ explanation, reply: explanation, detectedElements, lang });
   } catch (err: any) {
     const mapped = mapGeminiError(err);
     console.warn('Screen analyze error:', mapped.message);
     res.status(mapped.status).json({ error: mapped.message });
+  }
+});
+
+// Real-Time Live Weather Intelligence Endpoint (Open-Meteo — Strict Host Allowlist, Zero Fabricated Data)
+app.get('/api/weather', async (req: Request, res: Response) => {
+  try {
+    const rawCity = typeof req.query.city === 'string' ? req.query.city.trim().slice(0, 80) : '';
+    const rawLat = typeof req.query.lat === 'string' ? Number(req.query.lat) : NaN;
+    const rawLon = typeof req.query.lon === 'string' ? Number(req.query.lon) : NaN;
+    const lang = typeof req.query.lang === 'string' ? req.query.lang : 'bn-BD';
+    const scope = (typeof req.query.scope === 'string' ? req.query.scope : 'today') as WeatherIntentScope;
+
+    let lat = Number.isFinite(rawLat) && rawLat >= -90 && rawLat <= 90 ? rawLat : NaN;
+    let lon = Number.isFinite(rawLon) && rawLon >= -180 && rawLon <= 180 ? rawLon : NaN;
+    let locationName = rawCity;
+
+    if ((Number.isNaN(lat) || Number.isNaN(lon)) && rawCity) {
+      const geoUrl = new URL('https://geocoding-api.open-meteo.com/v1/search');
+      geoUrl.searchParams.set('name', rawCity);
+      geoUrl.searchParams.set('count', '1');
+      geoUrl.searchParams.set('language', 'en');
+      geoUrl.searchParams.set('format', 'json');
+
+      const geoRes = await fetch(geoUrl.toString(), { signal: AbortSignal.timeout(7000) });
+      if (!geoRes.ok) {
+        return res.status(502).json({ error: 'Weather geocoding service is temporarily unavailable.' });
+      }
+      const geoJson: any = await geoRes.json();
+      const hit = Array.isArray(geoJson?.results) ? geoJson.results[0] : null;
+      if (!hit) {
+        return res.status(404).json({ error: `Location "${rawCity}" could not be found.` });
+      }
+      lat = Number(hit.latitude);
+      lon = Number(hit.longitude);
+      locationName = hit.country ? `${hit.name}, ${hit.country}` : String(hit.name || rawCity);
+    }
+
+    if (Number.isNaN(lat) || Number.isNaN(lon)) {
+      return res.status(400).json({
+        error: 'Provide either a city name (?city=Kolkata) or valid GPS coordinates (?lat=...&lon=...).',
+      });
+    }
+
+    const forecastUrl = new URL('https://api.open-meteo.com/v1/forecast');
+    forecastUrl.searchParams.set('latitude', String(lat));
+    forecastUrl.searchParams.set('longitude', String(lon));
+    forecastUrl.searchParams.set(
+      'current',
+      'temperature_2m,relative_humidity_2m,apparent_temperature,weather_code,wind_speed_10m'
+    );
+    forecastUrl.searchParams.set(
+      'daily',
+      'weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max,precipitation_sum,wind_speed_10m_max'
+    );
+    forecastUrl.searchParams.set('forecast_days', '7');
+    forecastUrl.searchParams.set('timezone', 'auto');
+
+    const weatherRes = await fetch(forecastUrl.toString(), { signal: AbortSignal.timeout(8000) });
+    if (!weatherRes.ok) {
+      return res.status(502).json({ error: 'Live weather forecast API returned an error.' });
+    }
+    const raw: any = await weatherRes.json();
+    const cur = raw?.current;
+    const dailyRaw = raw?.daily;
+    if (!cur || !dailyRaw) {
+      return res.status(502).json({ error: 'Incomplete live weather payload received.' });
+    }
+
+    const curCode = Number(cur.weather_code ?? 0);
+    const curDesc = decodeWmoWeatherCode(curCode);
+    const times: string[] = Array.isArray(dailyRaw.time) ? dailyRaw.time : [];
+    const daily: WeatherDayForecast[] = times.slice(0, 7).map((dateStr: string, idx: number) => {
+      const code = Number(dailyRaw.weather_code?.[idx] ?? 0);
+      const desc = decodeWmoWeatherCode(code);
+      const windMax = Number(dailyRaw.wind_speed_10m_max?.[idx] ?? 0);
+      const rainPct = Number(dailyRaw.precipitation_probability_max?.[idx] ?? 0);
+      return {
+        date: String(dateStr),
+        weatherCode: code,
+        conditionEn: desc.en,
+        conditionBn: desc.bn,
+        conditionHi: desc.hi,
+        tempMaxC: Number(dailyRaw.temperature_2m_max?.[idx] ?? cur.temperature_2m ?? 0),
+        tempMinC: Number(dailyRaw.temperature_2m_min?.[idx] ?? cur.temperature_2m ?? 0),
+        rainProbabilityPct: Math.max(0, Math.min(100, Math.round(rainPct))),
+        precipitationMm: Number(dailyRaw.precipitation_sum?.[idx] ?? 0),
+        windMaxKmh: windMax,
+        isSevere: Boolean(desc.severe) || windMax >= 50,
+      };
+    });
+
+    const currentTempC = Number(cur.temperature_2m ?? 0);
+    const currentWindKmh = Number(cur.wind_speed_10m ?? 0);
+    const alerts = buildSevereWeatherAlerts(curCode, currentWindKmh, currentTempC, daily[0], lang);
+
+    const report: LiveWeatherReport = {
+      locationName: locationName || `${lat.toFixed(2)}, ${lon.toFixed(2)}`,
+      latitude: lat,
+      longitude: lon,
+      timezone: String(raw.timezone || DEFAULT_TIMEZONE),
+      fetchedAtIso: new Date().toISOString(),
+      source: 'open-meteo',
+      current: {
+        temperatureC: currentTempC,
+        apparentTempC: Number(cur.apparent_temperature ?? currentTempC),
+        humidityPct: Math.max(0, Math.min(100, Math.round(Number(cur.relative_humidity_2m ?? 0)))),
+        windSpeedKmh: currentWindKmh,
+        rainProbabilityPct: daily[0]?.rainProbabilityPct ?? 0,
+        weatherCode: curCode,
+        conditionEn: curDesc.en,
+        conditionBn: curDesc.bn,
+        conditionHi: curDesc.hi,
+      },
+      daily,
+      alerts,
+    };
+
+    const voiceReply = formatWeatherVoiceReply(report, scope, lang);
+    res.json({ report, voiceReply, scope, lang });
+  } catch (err: any) {
+    console.warn('Weather API error:', err?.message || err);
+    res.status(503).json({
+      error: 'Unable to fetch live weather right now. Please check your internet connection and try again.',
+    });
   }
 });
 
@@ -690,7 +885,8 @@ app.post('/api/chat', async (req: Request, res: Response) => {
     }
 
     const ai = getGeminiClient();
-    const systemInstruction = buildSystemInstruction(mode, activeAffectionName, explicitLocation, lang);
+    const strictAnswerMode = req.body?.strictAnswerMode !== false;
+    const systemInstruction = buildSystemInstruction(mode, activeAffectionName, explicitLocation, lang, strictAnswerMode);
 
     // Format chat contents
     const contents: any[] = [];
@@ -802,7 +998,8 @@ app.post('/api/chat/tool-result', async (req: Request, res: Response) => {
     }));
 
     const ai = getGeminiClient();
-    const systemInstruction = buildSystemInstruction(mode, activeAffectionName, undefined, lang);
+    const strictAnswerMode = req.body?.strictAnswerMode !== false;
+    const systemInstruction = buildSystemInstruction(mode, activeAffectionName, undefined, lang, strictAnswerMode);
     const feedbackPrompt = [
       `The user asked: "${String(originalMessage || '').trim().slice(0, 1000)}"`,
       `Actual verified device execution results (JSON):`,
@@ -1285,8 +1482,9 @@ wss.on('connection', async (clientWs: WebSocket, request: any) => {
     const lang = urlObj.searchParams.get('lang') || 'bn-BD';
     const requestedHandle = urlObj.searchParams.get('handle')?.trim() || undefined;
 
+    const strictAnswerMode = urlObj.searchParams.get('strictAnswer') !== 'false';
     const ai = getGeminiClient();
-    const systemInstruction = buildSystemInstruction(mode, nickname, undefined, lang);
+    const systemInstruction = buildSystemInstruction(mode, nickname, undefined, lang, strictAnswerMode);
 
     const connectWithHandle = async (handleToUse?: string, includeFastVad = true) => {
       const liveConfig: Record<string, any> = {

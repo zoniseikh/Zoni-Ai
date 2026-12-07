@@ -11,7 +11,7 @@ import java.util.UUID
  * continuous command mode state reducer, and shared VoiceCommand -> TypedActionRequest mapper.
  *
  * Enforces all background assistant guarantees:
- * 1. Exact voice-only Bengali wake response: "হ্যাঁ বলো"
+ * 1. Direct activation into Continuous Command Mode on wake word detection (no greeting).
  * 2. Zero wake response notifications, zero screen popups, zero auto-opening MainActivity/WebView.
  * 3. Continuous command mode stays active across consecutive commands until user says
  *    "ধন্যবাদ জোনি" / "Stop Listening" (or stops the foreground service explicitly).
@@ -21,7 +21,6 @@ import java.util.UUID
 enum class BackgroundAssistantMode {
     STOPPED,
     WAKE_WORD_LISTENING,
-    WAKE_GREETING,
     CONTINUOUS_COMMAND_MODE,
     PAUSED_FOR_FOREGROUND_APP
 }
@@ -30,7 +29,6 @@ data class BackgroundModeTransition(
     val nextMode: BackgroundAssistantMode,
     val shouldOpenActivity: Boolean = false,
     val shouldPostWakeNotification: Boolean = false,
-    val spokenGreeting: String? = null,
     val spokenFarewell: String? = null,
     val shouldStartContinuousMic: Boolean = false,
     val shouldResumeWakeWord: Boolean = false,
@@ -39,9 +37,10 @@ data class BackgroundModeTransition(
 
 sealed class BackgroundAssistantEvent {
     data class WakeWordDetected(val remainingCommand: String = "") : BackgroundAssistantEvent()
-    data object WakeGreetingCompleted : BackgroundAssistantEvent()
     data object CommandCompleted : BackgroundAssistantEvent()
     data object GeminiTurnCompleted : BackgroundAssistantEvent()
+    data object AssistantResponseCompleted : BackgroundAssistantEvent()
+    data object CommandNoSpeechTimeout : BackgroundAssistantEvent()
     data object StopPhraseDetected : BackgroundAssistantEvent()
     data object ForegroundVoiceStarted : BackgroundAssistantEvent()
     data object ForegroundVoiceStopped : BackgroundAssistantEvent()
@@ -59,8 +58,17 @@ enum class AppLaunchWakeAction {
 
 object BackgroundCommandPolicy {
 
-    const val WAKE_RESPONSE_PHRASE: String = "হ্যাঁ, বলো।"
     const val STOP_ACK_PHRASE: String = "ঠিক আছে।"
+    const val COMMAND_NO_SPEECH_TIMEOUT_MS: Long = 7000L
+
+    fun localizedWakeGreetingText(languageCode: String): String {
+        val clean = languageCode.trim().lowercase()
+        return when {
+            clean.startsWith("bn") -> "হ্যাঁ বলো"
+            clean.startsWith("hi") -> "हाँ, बताइए"
+            else -> "Yes, tell me"
+        }
+    }
 
     /**
      * Pure deterministic policy deciding whether opening or resuming MainActivity should
@@ -230,25 +238,11 @@ object BackgroundCommandPolicy {
                     BackgroundModeTransition(nextMode = currentMode)
                 } else {
                     BackgroundModeTransition(
-                        nextMode = BackgroundAssistantMode.WAKE_GREETING,
-                        shouldOpenActivity = false,
-                        shouldPostWakeNotification = false,
-                        spokenGreeting = WAKE_RESPONSE_PHRASE,
-                        shouldStartContinuousMic = false,
-                        shouldResumeWakeWord = false
-                    )
-                }
-            }
-
-            is BackgroundAssistantEvent.WakeGreetingCompleted -> {
-                if (currentMode != BackgroundAssistantMode.WAKE_GREETING) {
-                    BackgroundModeTransition(nextMode = currentMode)
-                } else {
-                    BackgroundModeTransition(
                         nextMode = BackgroundAssistantMode.CONTINUOUS_COMMAND_MODE,
                         shouldOpenActivity = false,
                         shouldPostWakeNotification = false,
-                        shouldStartContinuousMic = true
+                        shouldStartContinuousMic = true,
+                        shouldResumeWakeWord = false
                     )
                 }
             }
@@ -285,6 +279,8 @@ object BackgroundCommandPolicy {
                 }
             }
 
+            is BackgroundAssistantEvent.AssistantResponseCompleted,
+            is BackgroundAssistantEvent.CommandNoSpeechTimeout,
             is BackgroundAssistantEvent.AudioFocusLostOrCallStarted,
             is BackgroundAssistantEvent.UnrecoverableBackgroundError -> {
                 if (currentMode == BackgroundAssistantMode.STOPPED ||
@@ -344,7 +340,7 @@ object VoiceCommandActionMapper {
             actionType = type,
             arguments = args,
             requiredPermissions = type.requiredPermissions,
-            requiresConfirmation = false,
+            requiresConfirmation = type.requiresConfirmation,
             timeoutMs = type.defaultTimeoutMs
         )
 
@@ -423,6 +419,33 @@ object VoiceCommandActionMapper {
                     put("note", cmd.note)
                     if (cmd.timeLabel.isNotBlank()) put("time", cmd.timeLabel)
                 }
+            )
+            is VoiceCommand.TakeScreenshot -> build(
+                AllowedActionType.CAPTURE_SCREENSHOT,
+                mapOf("save" to cmd.saveToGallery.toString())
+            )
+            is VoiceCommand.GetWeather -> build(
+                AllowedActionType.GET_WEATHER,
+                buildMap {
+                    if (cmd.city.isNotBlank()) put("city", cmd.city)
+                    put("scope", cmd.scope)
+                }
+            )
+            is VoiceCommand.DeleteWhatsAppMessage -> build(
+                AllowedActionType.WHATSAPP_DELETE_MESSAGE,
+                buildMap {
+                    if (cmd.messageQuery.isNotBlank()) put("message_query", cmd.messageQuery)
+                    put("select_last", cmd.selectLastMessage.toString())
+                    put("scope", cmd.scope)
+                }
+            )
+            is VoiceCommand.DeleteWhatsAppChat -> build(
+                AllowedActionType.WHATSAPP_DELETE_CHAT,
+                mapOf("contact_name" to cmd.contactName)
+            )
+            is VoiceCommand.LookupContactNumber -> build(
+                AllowedActionType.CONTACT_SEARCH,
+                mapOf("query" to cmd.contactName)
             )
             else -> null
         }

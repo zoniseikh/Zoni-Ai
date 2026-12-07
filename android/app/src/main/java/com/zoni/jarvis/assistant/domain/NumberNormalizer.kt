@@ -135,4 +135,60 @@ object NumberNormalizer {
             "Digit sequence of length ${digitsOnly.length} does not match any valid telephone format."
         )
     }
+
+    private val ASCII_TO_BENGALI_DIGIT_MAP = mapOf(
+        '0' to '০', '1' to '১', '2' to '২', '3' to '৩', '4' to '৪',
+        '5' to '৫', '6' to '৬', '7' to '৭', '8' to '৮', '9' to '৯'
+    )
+
+    /**
+     * Formats a stored phone number for natural spoken voice output WITHOUT saying "+91" or "Plus Nine One".
+     * Stored contact numbers are never altered; only spoken pronunciation omits redundant country codes.
+     * Example: "+91 9876543210" -> "নম্বর ৯৮৭৬৫ ৪৩২১০।" (bn) / "Number 98765 43210." (en)
+     */
+    fun formatPhoneNumberForSpeech(
+        storedNumber: String,
+        languageCode: String = "bn-BD",
+        includePrefixWord: Boolean = true
+    ): String {
+        val raw = storedNumber.trim()
+        if (raw.isEmpty()) return ""
+
+        val ascii = convertDigitsToAscii(raw)
+        var digits = ascii.filter { it.isDigit() }
+        if (digits.isEmpty()) return raw
+
+        if (digits.startsWith("00")) {
+            digits = digits.drop(2)
+        }
+        digits = when {
+            digits.length == 12 && digits.startsWith("91") -> digits.drop(2)
+            digits.length == 13 && digits.startsWith("880") -> "0" + digits.drop(3)
+            digits.length == 11 && digits.startsWith("1") -> digits.drop(1)
+            digits.length > 10 && raw.startsWith("+") -> digits.takeLast(10)
+            else -> digits
+        }
+
+        val grouped = when (digits.length) {
+            10 -> "${digits.substring(0, 5)} ${digits.substring(5)}"
+            11 -> "${digits.substring(0, 5)} ${digits.substring(5)}"
+            else -> digits.chunked(4).joinToString(" ")
+        }
+
+        val langLower = languageCode.trim().lowercase()
+        return when {
+            langLower.startsWith("bn") -> {
+                val bn = buildString(grouped.length) {
+                    for (ch in grouped) append(ASCII_TO_BENGALI_DIGIT_MAP[ch] ?: ch)
+                }
+                if (includePrefixWord) "নম্বর $bn।" else bn
+            }
+            langLower.startsWith("hi") -> {
+                if (includePrefixWord) "नंबर $grouped।" else grouped
+            }
+            else -> {
+                if (includePrefixWord) "Number $grouped." else grouped
+            }
+        }
+    }
 }

@@ -2115,4 +2115,590 @@ object VisualScreenFingerprintCache {
     }
 }
 
+// ============================================================================
+// PART 7 — YOUTUBE AD/POPUP DISMISSAL & NAVIGATION TAB ENGINE (PURE JVM-TESTABLE)
+// ============================================================================
+
+data class YouTubeControlMatch(
+    val node: AccessibleNodeSnapshot,
+    val clickableNode: AccessibleNodeSnapshot?,
+    val label: String,
+    val bounds: AccessibleRect,
+    val kind: String
+)
+
+object YouTubeNavigationAndAdEngine {
+
+    private val SKIP_AD_KEYWORDS = listOf(
+        "skip ad", "skip ads", "skip", "স্কিপ", "অ্যাড স্কিপ", "एड स्किप", "स्किप करें"
+    )
+
+    private val POPUP_DISMISS_KEYWORDS = listOf(
+        "no thanks", "not now", "dismiss", "skip trial", "close ad", "got it",
+        "না ধন্যবাদ", "এখন না", "বন্ধ করুন", "अभी नहीं", "बंद करें"
+    )
+
+    private val TAB_SYNONYMS: Map<String, Set<String>> = mapOf(
+        "home" to setOf("home", "হোম", "होम"),
+        "shorts" to setOf("shorts", "শর্টস", "शॉर्ट्स"),
+        "subscriptions" to setOf("subscriptions", "সাবস্ক্রিপশন", "সাবস্ক্রিপশনস", "सब्सक्रिप्शन"),
+        "search" to setOf("search", "search youtube", "সার্চ", "খুঁজুন", "सर्च", "खोजें"),
+        "you" to setOf("you", "library", "লাইব্রেরি", "আপনি", "लाइब्रेरी")
+    )
+
+    /**
+     * Detects a visible, enabled YouTube "Skip Ad" button or promo popup dismissal button
+     * (never clicks ad links or purchase buttons).
+     */
+    fun findAdSkipOrPopupDismiss(nodes: List<AccessibleNodeSnapshot>): YouTubeControlMatch? {
+        val nodesById = nodes.associateBy { it.nodeId }
+        for (node in nodes) {
+            if (node.isPassword || !node.isVisibleToUser || !node.isEnabled) continue
+            val vid = node.viewIdResourceName?.lowercase().orEmpty()
+            val combined = node.combinedLabel.lowercase()
+            if (combined.isEmpty() && !vid.contains("skip_ad")) continue
+
+            val isSkipAd = vid.contains("skip_ad") ||
+                SKIP_AD_KEYWORDS.any { kw -> combined == kw || combined.startsWith("$kw ") || combined.contains("skip ad") }
+            val isPopupDismiss = !isSkipAd && POPUP_DISMISS_KEYWORDS.any { kw -> combined == kw || combined.startsWith("$kw ") }
+
+            if (!isSkipAd && !isPopupDismiss) continue
+
+            val clickable = AccessibilityTreeResolver.findNearestClickableNode(node, nodesById, maxDepth = 4)
+            val bounds = if (node.bounds.isValidVisible) node.bounds else clickable?.bounds ?: node.bounds
+            if (clickable == null && !bounds.isValidVisible) continue
+
+            return YouTubeControlMatch(
+                node = node,
+                clickableNode = clickable,
+                label = node.combinedLabel.ifBlank { if (isSkipAd) "Skip Ad" else "Dismiss" },
+                bounds = bounds,
+                kind = if (isSkipAd) "skip_ad" else "dismiss_popup"
+            )
+        }
+        return null
+    }
+
+    /**
+     * Resolves a YouTube navigation control (Home, Shorts, Subscriptions, Search, You/Library).
+     */
+    fun findNavigationTab(nodes: List<AccessibleNodeSnapshot>, rawTab: String): YouTubeControlMatch? {
+        val lower = rawTab.trim().lowercase()
+        val canonicalEntry = TAB_SYNONYMS.entries.firstOrNull { (key, terms) ->
+            lower == key || terms.any { lower == it || lower.contains(it) }
+        } ?: return null
+
+        val acceptedTerms = canonicalEntry.value
+        val nodesById = nodes.associateBy { it.nodeId }
+
+        for (node in nodes) {
+            if (node.isPassword || !node.isVisibleToUser || !node.isEnabled) continue
+            val txt = node.text?.trim()?.lowercase().orEmpty()
+            val desc = node.contentDescription?.trim()?.lowercase().orEmpty()
+            val matched = acceptedTerms.any { term ->
+                txt == term || desc == term || desc.startsWith("$term,") || desc.startsWith("$term ")
+            }
+            if (!matched) continue
+
+            val clickable = AccessibilityTreeResolver.findNearestClickableNode(node, nodesById, maxDepth = 4)
+            val bounds = if (node.bounds.isValidVisible) node.bounds else clickable?.bounds ?: node.bounds
+            if (clickable == null && !bounds.isValidVisible) continue
+
+            return YouTubeControlMatch(
+                node = node,
+                clickableNode = clickable,
+                label = node.text?.trim()?.ifEmpty { null } ?: node.contentDescription?.trim().orEmpty().ifEmpty { canonicalEntry.key },
+                bounds = bounds,
+                kind = "youtube_tab_${canonicalEntry.key}"
+            )
+        }
+        return null
+    }
+}
+
+// ============================================================================
+// PART 8 — WHATSAPP SAFE DELETION ENGINE (SEPARATE MESSAGE vs CHAT WORKFLOWS)
+// ============================================================================
+
+enum class WhatsAppDeleteScope(val wireName: String) {
+    DELETE_FOR_ME("delete_for_me"),
+    DELETE_FOR_EVERYONE("delete_for_everyone");
+
+    companion object {
+        fun fromString(raw: String?): WhatsAppDeleteScope {
+            val clean = raw?.trim()?.lowercase().orEmpty()
+            return if (clean.contains("everyone") || clean.contains("all") || clean.contains("সবার") || clean.contains("सभी")) {
+                DELETE_FOR_EVERYONE
+            } else {
+                DELETE_FOR_ME
+            }
+        }
+    }
+}
+
+data class WhatsAppMessageBubbleCandidate(
+    val node: AccessibleNodeSnapshot,
+    val longClickableNode: AccessibleNodeSnapshot?,
+    val text: String,
+    val bounds: AccessibleRect,
+    val score: Int
+)
+
+sealed class WhatsAppMessageTargetResolution {
+    data class Matched(val candidate: WhatsAppMessageBubbleCandidate, val totalVisibleMessages: Int) : WhatsAppMessageTargetResolution()
+    data class Ambiguous(val query: String, val candidates: List<WhatsAppMessageBubbleCandidate>) : WhatsAppMessageTargetResolution()
+    data class NotFound(val reason: String, val failureCode: String) : WhatsAppMessageTargetResolution()
+}
+
+data class WhatsAppDeleteDialogChoice(
+    val optionNode: AccessibleNodeSnapshot,
+    val clickableNode: AccessibleNodeSnapshot?,
+    val label: String,
+    val bounds: AccessibleRect,
+    val scope: WhatsAppDeleteScope
+)
+
+object WhatsAppDeletionEngine {
+
+    private val MESSAGE_BUBBLE_ID_HINTS = listOf(
+        "message_text", "conversation_row", "main_layout", "msg_text", "quoted_message"
+    )
+
+    private val DELETE_ICON_LABELS = setOf(
+        "delete", "delete message", "delete chat", "মুছুন", "ডিলিট", "डिलीट", "हटाएं"
+    )
+
+    private val DELETE_FOR_EVERYONE_LABELS = listOf(
+        "delete for everyone", "সবার জন্য মুছুন", "সবার জন্য ডিলিট", "सभी के लिए हटाएं", "सभी के लिए डिलीट"
+    )
+
+    private val DELETE_FOR_ME_LABELS = listOf(
+        "delete for me", "আমার জন্য মুছুন", "আমার জন্য ডিলিট", "मेरे लिए हटाएं", "मेरे लिए डिलीट"
+    )
+
+    private val CHAT_DELETE_CONFIRM_LABELS = listOf(
+        "delete chat", "delete", "চ্যাট মুছুন", "মুছুন", "ডিলিট", "चैट हटाएं", "हटाएं"
+    )
+
+    private val DELETED_PLACEHOLDER_MARKERS = listOf(
+        "you deleted this message",
+        "this message was deleted",
+        "আপনি এই মেসেজটি মুছেছেন",
+        "এই মেসেজটি মুছে ফেলা হয়েছে",
+        "आपने यह मैसेज डिलीट किया"
+    )
+
+    /**
+     * Checks whether the current WhatsApp screen is inside an individual conversation (has composer)
+     * vs on the main Chats list (must NEVER confuse chat-level deletion with single-message deletion).
+     */
+    fun isInsideConversationScreen(nodes: List<AccessibleNodeSnapshot>): Boolean {
+        return nodes.any { node ->
+            !node.isPassword && node.isEditable && node.isVisibleToUser && (
+                node.viewIdResourceName?.lowercase()?.contains("entry") == true ||
+                    node.hintText?.lowercase()?.contains("message") == true ||
+                    node.hintText?.contains("মেসেজ") == true ||
+                    node.bounds.top > 400
+                )
+        }
+    }
+
+    /**
+     * Checks whether the current WhatsApp screen is the main Chats list (not inside a conversation).
+     */
+    fun isOnChatListScreen(nodes: List<AccessibleNodeSnapshot>): Boolean {
+        if (isInsideConversationScreen(nodes)) return false
+        return nodes.any { node ->
+            val vid = node.viewIdResourceName?.lowercase().orEmpty()
+            val lbl = node.combinedLabel.lowercase()
+            vid.contains("conversations_row") ||
+                vid.contains("contact_row_container") ||
+                lbl == "chats" || lbl == "চ্যাট" || lbl == "चैट"
+        }
+    }
+
+    /**
+     * Workflow A — Locate ONE specific message bubble inside an open WhatsApp conversation.
+     * Supports selecting by exact/partial message text OR selecting the last/latest message ("last" / "শেষ").
+     * Strictly refuses to guess when multiple bubbles match equally.
+     */
+    fun resolveSingleMessageBubble(
+        nodes: List<AccessibleNodeSnapshot>,
+        messageQuery: String = "",
+        selectLastMessage: Boolean = false
+    ): WhatsAppMessageTargetResolution {
+        if (!isInsideConversationScreen(nodes)) {
+            return WhatsAppMessageTargetResolution.NotFound(
+                reason = "Please open the target WhatsApp conversation first before deleting a single message.",
+                failureCode = "not_in_whatsapp_conversation"
+            )
+        }
+
+        val nodesById = nodes.associateBy { it.nodeId }
+        val composerTop = nodes
+            .firstOrNull { it.isEditable && it.isVisibleToUser && it.bounds.isValidVisible }
+            ?.bounds?.top ?: 1800
+
+        val visibleBubbles = mutableListOf<WhatsAppMessageBubbleCandidate>()
+        for (node in nodes) {
+            if (node.isPassword || node.isEditable || !node.isVisibleToUser || !node.isEnabled) continue
+            if (!node.bounds.isValidVisible) continue
+            // Exclude top toolbar header and bottom composer area
+            if (node.bounds.top < 200 || node.bounds.bottom > composerTop - 16) continue
+
+            val txt = node.text?.trim().orEmpty()
+            if (txt.isEmpty() || txt.length > 600) continue
+            // Exclude pure timestamps (e.g. "10:42 PM", "Yesterday", "Today")
+            if (Regex("^(?:\\d{1,2}:\\d{2}\\s*(?:am|pm)?|today|yesterday|আজ|গতকাল)$", RegexOption.IGNORE_CASE).matches(txt)) {
+                continue
+            }
+            val vid = node.viewIdResourceName?.lowercase().orEmpty()
+            val isBubbleLike = MESSAGE_BUBBLE_ID_HINTS.any { vid.contains(it) } ||
+                node.className?.lowercase()?.contains("textview") == true
+            if (!isBubbleLike) continue
+
+            val longClickable = AccessibilityTreeResolver.findNearestClickableNode(node, nodesById, maxDepth = 4)
+            visibleBubbles.add(
+                WhatsAppMessageBubbleCandidate(
+                    node = node,
+                    longClickableNode = longClickable,
+                    text = txt,
+                    bounds = node.bounds,
+                    score = 50
+                )
+            )
+        }
+
+        if (visibleBubbles.isEmpty()) {
+            return WhatsAppMessageTargetResolution.NotFound(
+                reason = "No selectable WhatsApp message bubble was found on the current screen.",
+                failureCode = "whatsapp_message_not_found"
+            )
+        }
+
+        // Order top-to-bottom so last() is the newest visible message
+        val ordered = visibleBubbles.sortedBy { it.bounds.top }
+        val cleanQuery = messageQuery.trim()
+        val wantsLast = selectLastMessage ||
+            cleanQuery.isEmpty() ||
+            Regex("^(?:last|latest|recent|this|last\\s+message|শেষ|শেষের|এই\\s+মেসেজ|আখিরি|आखिरी)$", RegexOption.IGNORE_CASE)
+                .matches(cleanQuery)
+
+        if (wantsLast) {
+            return WhatsAppMessageTargetResolution.Matched(ordered.last(), ordered.size)
+        }
+
+        val lowerQ = cleanQuery.lowercase()
+        val scored = ordered.mapNotNull { cand ->
+            val lowerT = cand.text.lowercase()
+            val score = when {
+                lowerT == lowerQ -> 100
+                lowerT.contains(lowerQ) -> 86
+                MultilingualNameMatcher.matchesQuery(cand.text, cleanQuery) -> 78
+                else -> 0
+            }
+            if (score > 0) cand.copy(score = score) else null
+        }.sortedWith(compareByDescending<WhatsAppMessageBubbleCandidate> { it.score }.thenByDescending { it.bounds.top })
+
+        if (scored.isEmpty()) {
+            return WhatsAppMessageTargetResolution.NotFound(
+                reason = "Could not find a visible message matching \"$cleanQuery\" in this WhatsApp chat.",
+                failureCode = "whatsapp_message_not_found"
+            )
+        }
+
+        val topScore = scored.first().score
+        val tied = scored.filter { it.score >= topScore - 4 }
+        if (tied.size > 1) {
+            return WhatsAppMessageTargetResolution.Ambiguous(cleanQuery, tied.take(4))
+        }
+        return WhatsAppMessageTargetResolution.Matched(tied.first(), ordered.size)
+    }
+
+    /**
+     * Safety check after long-pressing a message or chat: verifies WhatsApp selection mode shows
+     * exactly 1 item selected (never accidentally multi-selected 2+ messages or chats!).
+     */
+    fun verifySingleSelectionActive(nodes: List<AccessibleNodeSnapshot>): Boolean {
+        val topBarLabels = nodes
+            .filter { it.isVisibleToUser && it.bounds.isValidVisible && it.bounds.top < 280 }
+            .mapNotNull { it.text?.trim()?.takeIf { s -> s.isNotEmpty() } }
+
+        // If WhatsApp shows a numeric count in the action bar, it MUST be "1" (or Bengali "১")
+        val numericBadge = topBarLabels.firstOrNull { Regex("^[0-9০-৯]+$").matches(it) }
+        if (numericBadge != null) {
+            return numericBadge == "1" || numericBadge == "১"
+        }
+        // Fallback: accept if the Delete action icon appeared in the top action bar
+        return resolveDeleteActionIcon(nodes) != null
+    }
+
+    /**
+     * Finds the Trash/Delete icon in WhatsApp's contextual action bar after long-press.
+     */
+    fun resolveDeleteActionIcon(nodes: List<AccessibleNodeSnapshot>): AccessibleNodeSnapshot? {
+        val nodesById = nodes.associateBy { it.nodeId }
+        for (node in nodes) {
+            if (node.isPassword || !node.isVisibleToUser || !node.isEnabled) continue
+            val vid = node.viewIdResourceName?.lowercase().orEmpty()
+            val desc = node.contentDescription?.trim()?.lowercase().orEmpty()
+            val txt = node.text?.trim()?.lowercase().orEmpty()
+
+            val isDelete = vid.contains("menuitem_delete") ||
+                vid.endsWith(":id/delete") ||
+                DELETE_ICON_LABELS.any { desc == it || txt == it }
+            if (!isDelete) continue
+
+            val clickable = AccessibilityTreeResolver.findNearestClickableNode(node, nodesById, maxDepth = 3)
+            if (clickable != null || node.bounds.isValidVisible) {
+                return clickable ?: node
+            }
+        }
+        return null
+    }
+
+    /**
+     * Inside WhatsApp's message-delete confirmation dialog, explicitly distinguishes
+     * "Delete for me" vs "Delete for everyone" — NEVER confuses the two scopes.
+     */
+    fun resolveMessageDeleteDialogOption(
+        nodes: List<AccessibleNodeSnapshot>,
+        requestedScope: WhatsAppDeleteScope
+    ): WhatsAppDeleteDialogChoice? {
+        val nodesById = nodes.associateBy { it.nodeId }
+        val targetLabels = when (requestedScope) {
+            WhatsAppDeleteScope.DELETE_FOR_EVERYONE -> DELETE_FOR_EVERYONE_LABELS
+            WhatsAppDeleteScope.DELETE_FOR_ME -> DELETE_FOR_ME_LABELS
+        }
+        val forbiddenLabels = when (requestedScope) {
+            WhatsAppDeleteScope.DELETE_FOR_EVERYONE -> DELETE_FOR_ME_LABELS
+            WhatsAppDeleteScope.DELETE_FOR_ME -> DELETE_FOR_EVERYONE_LABELS
+        }
+
+        for (node in nodes) {
+            if (node.isPassword || !node.isVisibleToUser || !node.isEnabled) continue
+            val combined = node.combinedLabel.lowercase()
+            if (combined.isEmpty()) continue
+            if (forbiddenLabels.any { combined.contains(it) }) continue
+            if (targetLabels.any { combined == it || combined.contains(it) }) {
+                val clickable = AccessibilityTreeResolver.findNearestClickableNode(node, nodesById, maxDepth = 3)
+                val bounds = if (node.bounds.isValidVisible) node.bounds else clickable?.bounds ?: node.bounds
+                if (clickable != null || bounds.isValidVisible) {
+                    return WhatsAppDeleteDialogChoice(
+                        optionNode = node,
+                        clickableNode = clickable,
+                        label = node.combinedLabel,
+                        bounds = bounds,
+                        scope = requestedScope
+                    )
+                }
+            }
+        }
+        return null
+    }
+
+    /**
+     * Finds the final confirmation button inside WhatsApp's "Delete this chat?" dialog.
+     * Refuses if the dialog looks like a single-message dialog ("Delete for everyone").
+     */
+    fun resolveChatDeleteConfirmButton(nodes: List<AccessibleNodeSnapshot>): AccessibleNodeSnapshot? {
+        val allLower = nodes.map { it.combinedLabel.lowercase() }
+        // Safety guard: never tap inside a single-message delete dialog when deleting a chat
+        if (allLower.any { lbl -> DELETE_FOR_EVERYONE_LABELS.any { lbl.contains(it) } || DELETE_FOR_ME_LABELS.any { lbl.contains(it) } }) {
+            return null
+        }
+        val nodesById = nodes.associateBy { it.nodeId }
+        for (node in nodes) {
+            if (node.isPassword || !node.isVisibleToUser || !node.isEnabled) continue
+            val txt = node.text?.trim()?.lowercase().orEmpty()
+            val cls = node.className?.lowercase().orEmpty()
+            val isButtonLike = cls.contains("button") || node.isClickable
+            if (!isButtonLike) continue
+            if (CHAT_DELETE_CONFIRM_LABELS.any { txt == it }) {
+                val clickable = AccessibilityTreeResolver.findNearestClickableNode(node, nodesById, maxDepth = 3)
+                return clickable ?: node
+            }
+        }
+        return null
+    }
+
+    /**
+     * Post-deletion verification for Workflow A: verifies the deleted message text disappeared
+     * or was replaced by WhatsApp's "You deleted this message" placeholder.
+     */
+    fun verifyMessageDeleted(
+        afterNodes: List<AccessibleNodeSnapshot>,
+        deletedMessageText: String
+    ): Boolean {
+        val clean = deletedMessageText.trim().lowercase()
+        if (clean.isEmpty()) return false
+        val visibleTexts = afterNodes
+            .filter { !it.isPassword && !it.isEditable && it.isVisibleToUser }
+            .mapNotNull { it.text?.trim()?.lowercase()?.takeIf { s -> s.isNotEmpty() } }
+
+        val stillPresent = visibleTexts.any { it == clean }
+        val deletedPlaceholderVisible = visibleTexts.any { txt ->
+            DELETED_PLACEHOLDER_MARKERS.any { marker -> txt.contains(marker) }
+        }
+        return !stillPresent || deletedPlaceholderVisible
+    }
+
+    /**
+     * Post-deletion verification for Workflow B: verifies the deleted chat contact row is no longer
+     * visible in the WhatsApp chat list.
+     */
+    fun verifyChatDeleted(
+        afterNodes: List<AccessibleNodeSnapshot>,
+        deletedChatName: String
+    ): Boolean {
+        val clean = deletedChatName.trim()
+        if (clean.isEmpty()) return false
+        val remainingRows = WhatsAppSmartContactEngine.collectContactRows(afterNodes)
+        return remainingRows.none { MultilingualNameMatcher.matchesQuery(it.displayName, clean) }
+    }
+}
+
+// ============================================================================
+// PART 9 — VOLUME BUTTON BACKGROUND GESTURE DETECTOR (PURE JVM-TESTABLE)
+// ============================================================================
+
+enum class VolumeButtonGestureType(val wireName: String) {
+    DOUBLE_VOLUME_UP("double_volume_up"),
+    VOLUME_UP_DOWN_CHORD("volume_up_down_chord"),
+    LONG_PRESS_VOLUME_DOWN("long_press_volume_down");
+
+    companion object {
+        fun fromString(raw: String?): VolumeButtonGestureType {
+            return when (raw?.trim()?.lowercase()) {
+                "volume_up_down_chord", "both", "chord" -> VOLUME_UP_DOWN_CHORD
+                "long_press_volume_down", "long_down" -> LONG_PRESS_VOLUME_DOWN
+                else -> DOUBLE_VOLUME_UP
+            }
+        }
+    }
+}
+
+/**
+ * Pure JVM-testable hardware Volume Button gesture detector for silent Background Command Mode
+ * activation (without launching MainActivity / dashboard).
+ *
+ * Uses Android KeyEvent integer constants directly (KEYCODE_VOLUME_UP=24, KEYCODE_VOLUME_DOWN=25,
+ * ACTION_DOWN=0, ACTION_UP=1) so it is 100% unit-testable on the JVM without Android framework mocks.
+ */
+class VolumeButtonGestureDetector(
+    private val doublePressWindowMs: Long = 480L,
+    private val chordWindowMs: Long = 300L,
+    private val longPressThresholdMs: Long = 650L,
+    private val triggerCooldownMs: Long = 1800L
+) {
+    private var lastVolUpDownMs: Long = 0L
+    private var volUpPressed: Boolean = false
+    private var volDownPressed: Boolean = false
+    private var volUpPressedAtMs: Long = 0L
+    private var volDownPressedAtMs: Long = 0L
+    private var lastTriggeredAtMs: Long = 0L
+
+    @Synchronized
+    fun onKeyEvent(
+        keyCode: Int,
+        action: Int,
+        repeatCount: Int,
+        nowMs: Long,
+        enabled: Boolean,
+        gestureType: VolumeButtonGestureType
+    ): Boolean {
+        if (!enabled) return false
+        if (keyCode != KEYCODE_VOLUME_UP && keyCode != KEYCODE_VOLUME_DOWN) return false
+
+        val inCooldown = lastTriggeredAtMs > 0L && (nowMs - lastTriggeredAtMs) < triggerCooldownMs
+
+        if (action == ACTION_DOWN) {
+            if (keyCode == KEYCODE_VOLUME_UP && repeatCount == 0) {
+                volUpPressed = true
+                volUpPressedAtMs = nowMs
+            } else if (keyCode == KEYCODE_VOLUME_DOWN && repeatCount == 0) {
+                volDownPressed = true
+                volDownPressedAtMs = nowMs
+            }
+
+            if (inCooldown) return false
+
+            return when (gestureType) {
+                VolumeButtonGestureType.DOUBLE_VOLUME_UP -> {
+                    if (keyCode == KEYCODE_VOLUME_UP && repeatCount == 0) {
+                        val delta = nowMs - lastVolUpDownMs
+                        if (lastVolUpDownMs > 0L && delta in 40L..doublePressWindowMs) {
+                            lastVolUpDownMs = 0L
+                            lastTriggeredAtMs = nowMs
+                            true
+                        } else {
+                            lastVolUpDownMs = nowMs
+                            false
+                        }
+                    } else {
+                        false
+                    }
+                }
+
+                VolumeButtonGestureType.VOLUME_UP_DOWN_CHORD -> {
+                    if (volUpPressed && volDownPressed &&
+                        kotlin.math.abs(volUpPressedAtMs - volDownPressedAtMs) <= chordWindowMs
+                    ) {
+                        lastTriggeredAtMs = nowMs
+                        volUpPressed = false
+                        volDownPressed = false
+                        true
+                    } else {
+                        false
+                    }
+                }
+
+                VolumeButtonGestureType.LONG_PRESS_VOLUME_DOWN -> {
+                    if (keyCode == KEYCODE_VOLUME_DOWN && volDownPressed &&
+                        repeatCount > 0 && (nowMs - volDownPressedAtMs) >= longPressThresholdMs
+                    ) {
+                        lastTriggeredAtMs = nowMs
+                        true
+                    } else {
+                        false
+                    }
+                }
+            }
+        } else if (action == ACTION_UP) {
+            if (keyCode == KEYCODE_VOLUME_UP) {
+                volUpPressed = false
+            } else if (keyCode == KEYCODE_VOLUME_DOWN) {
+                val heldMs = if (volDownPressed) nowMs - volDownPressedAtMs else 0L
+                volDownPressed = false
+                if (!inCooldown &&
+                    gestureType == VolumeButtonGestureType.LONG_PRESS_VOLUME_DOWN &&
+                    heldMs >= longPressThresholdMs
+                ) {
+                    lastTriggeredAtMs = nowMs
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
+    @Synchronized
+    fun reset() {
+        lastVolUpDownMs = 0L
+        volUpPressed = false
+        volDownPressed = false
+        volUpPressedAtMs = 0L
+        volDownPressedAtMs = 0L
+        lastTriggeredAtMs = 0L
+    }
+
+    companion object {
+        const val KEYCODE_VOLUME_UP = 24
+        const val KEYCODE_VOLUME_DOWN = 25
+        const val ACTION_DOWN = 0
+        const val ACTION_UP = 1
+    }
+}
+
+
 

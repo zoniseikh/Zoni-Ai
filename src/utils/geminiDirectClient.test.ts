@@ -79,10 +79,10 @@ test('verifyDirectGeminiApiKey calls official Google models endpoint with x-goog
   assert.ok(!netResult.message.includes(TEST_API_KEY));
 });
 
-test('buildGeminiFunctionDeclarations exposes all 36 ZONI assistant tools cleanly and omits empty parameter objects', () => {
+test('buildGeminiFunctionDeclarations exposes all 41 ZONI assistant tools cleanly and omits empty parameter objects', () => {
   const decls = buildGeminiFunctionDeclarations();
   assert.equal(decls.length, ASSISTANT_TOOL_SPECS.length);
-  assert.equal(decls.length, 36);
+  assert.equal(decls.length, 41);
 
   const batteryTool = decls.find((d) => d.name === 'battery_status');
   assert.ok(batteryTool);
@@ -252,7 +252,7 @@ test('Direct Gemini Live WebSocket helpers build official setup/audio/text/tool 
   assert.equal(setup.setup.realtimeInputConfig.automaticActivityDetection.endOfSpeechSensitivity, 'END_SENSITIVITY_HIGH');
   assert.equal(setup.setup.realtimeInputConfig.automaticActivityDetection.prefixPaddingMs, 120);
   assert.equal(setup.setup.realtimeInputConfig.automaticActivityDetection.silenceDurationMs, 320);
-  assert.equal(setup.setup.tools[0].functionDeclarations.length, 36);
+  assert.equal(setup.setup.tools[0].functionDeclarations.length, 41);
 
   const setupNoVad = buildDirectLiveSetupMessage({
     model: 'gemini-2.5-flash-native-audio-preview-12-2025',

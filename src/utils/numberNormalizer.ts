@@ -200,3 +200,74 @@ export function normalizePhoneNumber(input: string): NormalizerResult {
     reason: `Digit count (${digitsOnly.length}) does not match valid phone number formats.`,
   };
 }
+
+const ASCII_TO_BENGALI_DIGIT: Record<string, string> = {
+  '0': '০',
+  '1': '১',
+  '2': '২',
+  '3': '৩',
+  '4': '৪',
+  '5': '৫',
+  '6': '৬',
+  '7': '৭',
+  '8': '৮',
+  '9': '৯',
+};
+
+/**
+ * Formats a stored phone number for natural voice readout WITHOUT pronouncing "+91" / "Plus Nine One"
+ * or unnecessarily repeating international country codes.
+ *
+ * IMPORTANT: Never mutates or modifies the stored contact number itself.
+ * Example: "+91 9876543210" ->
+ *   bn-BD: "নম্বর ৯৮৭৬৫ ৪৩২১০।"
+ *   en-US: "Number 98765 43210."
+ *   hi-IN: "नंबर 98765 43210."
+ */
+export function formatPhoneNumberForSpeech(
+  storedNumber: string,
+  lang: string = 'bn-BD',
+  includePrefixWord: boolean = true
+): string {
+  const raw = String(storedNumber || '').trim();
+  if (!raw) return '';
+
+  const ascii = convertDigitsToAscii(raw);
+  let digits = ascii.replace(/[^0-9]/g, '');
+  if (!digits) return raw;
+
+  // Strip common international dialing prefixes for natural local speech ONLY
+  if (digits.startsWith('00')) {
+    digits = digits.slice(2);
+  }
+  if (digits.length === 12 && digits.startsWith('91')) {
+    digits = digits.slice(2); // India +91XXXXXXXXXX -> 10 local digits
+  } else if (digits.length === 13 && digits.startsWith('880')) {
+    digits = '0' + digits.slice(3); // Bangladesh +8801XXXXXXXXX -> 01XXXXXXXXX
+  } else if (digits.length === 11 && digits.startsWith('1')) {
+    digits = digits.slice(1); // US/CA +1XXXXXXXXXX -> 10 local digits
+  } else if (digits.length > 10 && raw.startsWith('+')) {
+    digits = digits.slice(-10);
+  }
+
+  // Group digits cleanly for natural speech cadence (e.g., 5-5 for 10 digits, 5-6 for 11 digits)
+  let grouped: string;
+  if (digits.length === 10) {
+    grouped = `${digits.slice(0, 5)} ${digits.slice(5)}`;
+  } else if (digits.length === 11) {
+    grouped = `${digits.slice(0, 5)} ${digits.slice(5)}`;
+  } else {
+    grouped = digits.replace(/(\d{4})(?=\d)/g, '$1 ').trim();
+  }
+
+  const normalizedLang = String(lang || 'bn-BD').toLowerCase();
+  if (normalizedLang.startsWith('bn')) {
+    const bnDigits = grouped.replace(/[0-9]/g, (d) => ASCII_TO_BENGALI_DIGIT[d] || d);
+    return includePrefixWord ? `নম্বর ${bnDigits}।` : bnDigits;
+  }
+  if (normalizedLang.startsWith('hi')) {
+    return includePrefixWord ? `नंबर ${grouped}।` : grouped;
+  }
+  return includePrefixWord ? `Number ${grouped}.` : grouped;
+}
+

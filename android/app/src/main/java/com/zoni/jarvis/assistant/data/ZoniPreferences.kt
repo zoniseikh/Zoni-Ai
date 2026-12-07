@@ -29,7 +29,9 @@ data class ZoniUserSettings(
     val wakeWordEnabled: Boolean = true,
     val backgroundListeningEnabled: Boolean = true,
     val wakePhrase: String = com.zoni.jarvis.assistant.wakeword.WakeWordConfig.DEFAULT_WAKE_PHRASE,
-    val enabledWakeAliases: Set<String> = com.zoni.jarvis.assistant.wakeword.WakeWordAliasIds.ALL_DEFAULT_SET
+    val strictAnswerMode: Boolean = true,
+    val volumeButtonGestureEnabled: Boolean = true,
+    val volumeButtonGestureType: String = DEFAULT_VOLUME_GESTURE_TYPE
 )
 
 class ZoniPreferences(private val context: Context) {
@@ -47,6 +49,9 @@ class ZoniPreferences(private val context: Context) {
         val WAKE_WORD_ENABLED = booleanPreferencesKey("zoni_wake_word_enabled")
         val BACKGROUND_LISTENING_ENABLED = booleanPreferencesKey("zoni_background_listening_enabled")
         val WAKE_PHRASE = stringPreferencesKey("zoni_wake_phrase")
+        val STRICT_ANSWER_MODE = booleanPreferencesKey("zoni_strict_answer_mode")
+        val VOLUME_GESTURE_ENABLED = booleanPreferencesKey("zoni_volume_gesture_enabled")
+        val VOLUME_GESTURE_TYPE = stringPreferencesKey("zoni_volume_gesture_type")
     }
 
     private val syncPrefs: SharedPreferences by lazy {
@@ -71,7 +76,9 @@ class ZoniPreferences(private val context: Context) {
             wakeWordEnabled = prefs[Keys.WAKE_WORD_ENABLED] ?: isWakeWordEnabledSync(),
             backgroundListeningEnabled = prefs[Keys.BACKGROUND_LISTENING_ENABLED] ?: isBackgroundListeningEnabledSync(),
             wakePhrase = prefs[Keys.WAKE_PHRASE]?.takeIf { it.isNotBlank() } ?: getWakePhraseSync(),
-            enabledWakeAliases = getEnabledWakeAliasesSync()
+            strictAnswerMode = prefs[Keys.STRICT_ANSWER_MODE] ?: isStrictAnswerModeSync(),
+            volumeButtonGestureEnabled = prefs[Keys.VOLUME_GESTURE_ENABLED] ?: isVolumeButtonGestureEnabledSync(),
+            volumeButtonGestureType = prefs[Keys.VOLUME_GESTURE_TYPE]?.takeIf { it.isNotBlank() } ?: getVolumeButtonGestureTypeSync()
         )
     }
 
@@ -159,20 +166,33 @@ class ZoniPreferences(private val context: Context) {
         return syncPrefs.edit().putString(SYNC_WAKE_PHRASE, clean).commit()
     }
 
-    fun getEnabledWakeAliasesSync(): Set<String> {
-        val raw = syncPrefs.getString(SYNC_WAKE_ALIASES, null)
-            ?: return com.zoni.jarvis.assistant.wakeword.WakeWordAliasIds.ALL_DEFAULT_SET
-        if (raw.isBlank()) return emptySet()
-        val parsed = raw.split(",").map { it.trim() }.filter { it.isNotEmpty() }
-        return com.zoni.jarvis.assistant.wakeword.WakeWordAliasIds.sanitize(parsed)
+    fun isStrictAnswerModeSync(): Boolean = syncPrefs.getBoolean(SYNC_STRICT_ANSWER_MODE, true)
+
+    fun setStrictAnswerModeSync(enabled: Boolean): Boolean {
+        return syncPrefs.edit().putBoolean(SYNC_STRICT_ANSWER_MODE, enabled).commit()
     }
 
-    fun setEnabledWakeAliasesSync(aliases: Collection<String>): Boolean {
-        val clean = com.zoni.jarvis.assistant.wakeword.WakeWordAliasIds.sanitize(aliases)
-        val csv = com.zoni.jarvis.assistant.wakeword.WakeWordAliasIds.ALL_DEFAULT_LIST
-            .filter { it in clean }
-            .joinToString(",")
-        return syncPrefs.edit().putString(SYNC_WAKE_ALIASES, csv).commit()
+    fun isVolumeButtonGestureEnabledSync(): Boolean = syncPrefs.getBoolean(SYNC_VOLUME_GESTURE_ENABLED, true)
+
+    fun setVolumeButtonGestureEnabledSync(enabled: Boolean): Boolean {
+        return syncPrefs.edit().putBoolean(SYNC_VOLUME_GESTURE_ENABLED, enabled).commit()
+    }
+
+    fun getVolumeButtonGestureTypeSync(): String {
+        val raw = syncPrefs.getString(SYNC_VOLUME_GESTURE_TYPE, DEFAULT_VOLUME_GESTURE_TYPE)
+            ?.trim()?.lowercase()
+        return when (raw) {
+            "double_volume_up", "volume_up_down_chord", "long_press_volume_down" -> raw
+            else -> DEFAULT_VOLUME_GESTURE_TYPE
+        }
+    }
+
+    fun setVolumeButtonGestureTypeSync(type: String): Boolean {
+        val normalized = when (type.trim().lowercase()) {
+            "double_volume_up", "volume_up_down_chord", "long_press_volume_down" -> type.trim().lowercase()
+            else -> DEFAULT_VOLUME_GESTURE_TYPE
+        }
+        return syncPrefs.edit().putString(SYNC_VOLUME_GESTURE_TYPE, normalized).commit()
     }
 
     fun getUserSettingsSync(): ZoniUserSettings {
@@ -186,7 +206,9 @@ class ZoniPreferences(private val context: Context) {
             wakeWordEnabled = isWakeWordEnabledSync(),
             backgroundListeningEnabled = isBackgroundListeningEnabledSync(),
             wakePhrase = getWakePhraseSync(),
-            enabledWakeAliases = getEnabledWakeAliasesSync()
+            strictAnswerMode = isStrictAnswerModeSync(),
+            volumeButtonGestureEnabled = isVolumeButtonGestureEnabledSync(),
+            volumeButtonGestureType = getVolumeButtonGestureTypeSync()
         )
     }
 
@@ -195,7 +217,8 @@ class ZoniPreferences(private val context: Context) {
         languageCode: String? = null,
         modeId: String? = null,
         voiceId: String? = null,
-        voiceMuted: Boolean? = null
+        voiceMuted: Boolean? = null,
+        strictAnswerMode: Boolean? = null
     ) {
         val editor = syncPrefs.edit()
         affectionName?.trim()?.takeIf { it.isNotEmpty() }?.let { editor.putString(SYNC_AFFECTION_NAME, it) }
@@ -203,6 +226,7 @@ class ZoniPreferences(private val context: Context) {
         modeId?.trim()?.takeIf { it.isNotEmpty() }?.let { editor.putString(SYNC_ACTIVE_MODE, it) }
         voiceId?.trim()?.takeIf { it.isNotEmpty() }?.let { editor.putString(SYNC_SELECTED_VOICE, it) }
         voiceMuted?.let { editor.putBoolean(SYNC_VOICE_MUTED, it) }
+        strictAnswerMode?.let { editor.putBoolean(SYNC_STRICT_ANSWER_MODE, it) }
         editor.apply()
     }
 
@@ -274,7 +298,6 @@ class ZoniPreferences(private val context: Context) {
         private const val SYNC_WAKE_WORD_ENABLED = "zoni_sync_wake_word_enabled"
         private const val SYNC_BG_LISTENING_ENABLED = "zoni_sync_bg_listening_enabled"
         private const val SYNC_WAKE_PHRASE = "zoni_sync_wake_phrase"
-        private const val SYNC_WAKE_ALIASES = "zoni_sync_wake_aliases"
         private const val SYNC_AFFECTION_NAME = "zoni_sync_affection_name"
         private const val SYNC_ACTIVE_LANGUAGE = "zoni_sync_active_language"
         private const val SYNC_ACTIVE_MODE = "zoni_sync_active_mode"
@@ -286,5 +309,9 @@ class ZoniPreferences(private val context: Context) {
         private const val SYNC_SPEAKER_UNCERTAIN_THRESHOLD = "zoni_sync_speaker_uncertain_threshold"
         private const val SYNC_SPEAKER_VOICEPRINT_PAYLOAD = "zoni_sync_speaker_voiceprint_payload"
         private const val SYNC_SPEAKER_VOICEPRINT_ENCRYPTED = "zoni_sync_speaker_voiceprint_encrypted"
+        private const val SYNC_STRICT_ANSWER_MODE = "zoni_sync_strict_answer_mode"
+        private const val SYNC_VOLUME_GESTURE_ENABLED = "zoni_sync_volume_gesture_enabled"
+        private const val SYNC_VOLUME_GESTURE_TYPE = "zoni_sync_volume_gesture_type"
+        const val DEFAULT_VOLUME_GESTURE_TYPE = "double_volume_up"
     }
 }

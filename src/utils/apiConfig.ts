@@ -54,6 +54,7 @@ export interface LiveWsUrlParams {
   voice?: string;
   lang?: string;
   handle?: string;
+  strictAnswer?: boolean;
 }
 
 export interface GeminiApiKeyValidationResult {
@@ -410,6 +411,8 @@ export function buildServerApiUrl(
   return base ? `${base}${normalizedPath}` : normalizedPath;
 }
 
+export const buildApiUrl = buildServerApiUrl;
+
 /**
  * Builds the server-side Gemini Live WebSocket URL (`ws(s)://<host>/live?...`).
  */
@@ -438,6 +441,9 @@ export function buildServerLiveWsUrl(
   if (params.voice) query.set('voice', params.voice);
   if (params.lang) query.set('lang', params.lang);
   if (params.handle) query.set('handle', params.handle);
+  if (typeof params.strictAnswer === 'boolean') {
+    query.set('strictAnswer', String(params.strictAnswer));
+  }
 
   const qs = query.toString();
   return `${wsBase}/live${qs ? `?${qs}` : ''}`;

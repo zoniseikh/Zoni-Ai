@@ -48,7 +48,12 @@ export type AssistantToolName =
   | 'verify_whatsapp_send'
   | 'answer_incoming_call'
   | 'reject_incoming_call'
-  | 'end_active_call';
+  | 'end_active_call'
+  | 'whatsapp_delete_message'
+  | 'whatsapp_delete_chat'
+  | 'capture_screenshot'
+  | 'analyze_screen'
+  | 'get_weather';
 
 export interface AssistantToolParamSpec {
   type: 'STRING' | 'BOOLEAN' | 'INTEGER';
@@ -754,6 +759,113 @@ export const ASSISTANT_TOOL_SPECS: readonly AssistantToolSpec[] = [
       required: [],
     },
   },
+  {
+    name: 'whatsapp_delete_message',
+    description:
+      'Delete ONLY ONE specific message bubble inside an active WhatsApp conversation (never the entire chat). Supports Delete for me or Delete for everyone. ALWAYS requires explicit user confirmation.',
+    requiredPermissions: ['ACCESSIBILITY_SERVICE'],
+    requiresConfirmation: true,
+    timeoutMs: 8000,
+    parameters: {
+      properties: {
+        message_query: {
+          type: 'STRING',
+          description: 'Optional text snippet of the single message to delete.',
+        },
+        select_last: {
+          type: 'BOOLEAN',
+          description: 'Set true to target the latest message bubble inside the active conversation.',
+        },
+        scope: {
+          type: 'STRING',
+          description: 'Deletion scope: "delete_for_me" or "delete_for_everyone".',
+          enum: ['delete_for_me', 'delete_for_everyone'],
+        },
+        confirmed: {
+          type: 'BOOLEAN',
+          description: 'Must only be true after explicit user confirmation.',
+        },
+      },
+      required: [],
+    },
+  },
+  {
+    name: 'whatsapp_delete_chat',
+    description:
+      'Delete an entire WhatsApp conversation thread from the WhatsApp chat list ONLY when the user explicitly asks to delete the whole chat. ALWAYS requires explicit user confirmation.',
+    requiredPermissions: ['ACCESSIBILITY_SERVICE'],
+    requiresConfirmation: true,
+    timeoutMs: 8000,
+    parameters: {
+      properties: {
+        contact_name: {
+          type: 'STRING',
+          description: 'Exact contact or chat name whose entire WhatsApp conversation should be deleted.',
+        },
+        confirmed: {
+          type: 'BOOLEAN',
+          description: 'Must only be true after explicit user confirmation.',
+        },
+      },
+      required: ['contact_name'],
+    },
+  },
+  {
+    name: 'capture_screenshot',
+    description:
+      'Capture a screenshot of the current screen via user-authorized MediaProjection (blocked on banking/payment/password screens) and optionally save to Gallery.',
+    requiredPermissions: ['MEDIA_PROJECTION'],
+    requiresConfirmation: false,
+    timeoutMs: 5000,
+    parameters: {
+      properties: {
+        save: {
+          type: 'BOOLEAN',
+          description: 'Set true to also save the captured screenshot to the device gallery.',
+        },
+      },
+      required: [],
+    },
+  },
+  {
+    name: 'analyze_screen',
+    description:
+      'Analyze the current screen using Accessibility text and/or authorized Screenshot + Gemini Vision to explain what is on screen or identify clickable UI elements.',
+    requiredPermissions: ['ACCESSIBILITY_SERVICE'],
+    requiresConfirmation: false,
+    timeoutMs: 8000,
+    parameters: {
+      properties: {
+        question: {
+          type: 'STRING',
+          description: 'Optional specific question about what is on the screen.',
+        },
+      },
+      required: [],
+    },
+  },
+  {
+    name: 'get_weather',
+    description:
+      'Fetch live weather, temperature, rain probability, severe storm alerts, and 7-day forecast for a city or current location using Open-Meteo.',
+    requiredPermissions: [],
+    requiresConfirmation: false,
+    timeoutMs: 8000,
+    parameters: {
+      properties: {
+        city: {
+          type: 'STRING',
+          description: 'Optional city or location name (e.g., Kolkata, Dhaka, Delhi).',
+        },
+        scope: {
+          type: 'STRING',
+          description: 'Query focus: today, tomorrow, week, rain, or temperature.',
+          enum: ['today', 'tomorrow', 'week', 'rain', 'temperature'],
+        },
+      },
+      required: [],
+    },
+  },
 ] as const;
 
 export const ASSISTANT_TOOL_MAP: ReadonlyMap<AssistantToolName, AssistantToolSpec> = new Map(
@@ -1162,6 +1274,36 @@ export function formatLocalizedActionOutcome(
       return `${name}, Android Telecom ने कॉल कंट्रोल अस्वीकार किया है। इस डिवाइस पर Default Dialer रोल आवश्यक हो सकता है।`;
     }
     return `${name}, Android Telecom declined the call-control request. On this device, granting Default Dialer role (ROLE_DIALER) may be required.`;
+  }
+
+  if (report.status === 'awaiting_confirmation') {
+    if (lang === 'bn-BD') {
+      return `${name}, নিশ্চিতকরণের অপেক্ষায়: ${report.message}`;
+    }
+    if (lang === 'hi-IN') {
+      return `${name}, पुष्टि की प्रतीक्षा है: ${report.message}`;
+    }
+    return `${name}, confirmation required: ${report.message}`;
+  }
+
+  if (report.status === 'whatsapp_message_deleted') {
+    if (lang === 'bn-BD') {
+      return `${name}, WhatsApp-এর শুধুমাত্র নির্দিষ্ট মেসেজটি ডিলিট করে যাচাই করা হয়েছে (পুরো চ্যাট অক্ষত আছে)।`;
+    }
+    if (lang === 'hi-IN') {
+      return `${name}, WhatsApp का केवल वह एक मैसेज डिलीट करके सत्यापित कर दिया गया है (पूरी चैट सुरक्षित है)।`;
+    }
+    return `${name}, deleted and verified only that single WhatsApp message (the rest of the chat is untouched).`;
+  }
+
+  if (report.status === 'whatsapp_chat_deleted') {
+    if (lang === 'bn-BD') {
+      return `${name}, নির্দিষ্ট WhatsApp চ্যাটটি ডিলিট করে যাচাই করা হয়েছে।`;
+    }
+    if (lang === 'hi-IN') {
+      return `${name}, निर्दिष्ट WhatsApp चैट डिलीट करके सत्यापित कर दी गई है।`;
+    }
+    return `${name}, deleted and verified the requested WhatsApp conversation.`;
   }
 
   if (report.status === 'cancelled') {

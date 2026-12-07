@@ -17,39 +17,28 @@ import org.junit.Test
 
 /**
  * JVM unit tests verifying ZONI AI's Background Voice Assistant lifecycle,
- * voice-only Bengali wake response, zero-popup/zero-Activity-launch guarantee,
- * Continuous Command Mode state transitions, stop phrases, and CommandDispatcher integration.
+ * direct activation into Continuous Command Mode, zero-popup/zero-Activity-launch guarantee,
+ * stop phrases, and CommandDispatcher integration.
  */
 class BackgroundVoiceAssistantTest {
 
     private val dispatcher = CommandDispatcher()
 
     @Test
-    fun wakeResponsePhraseMatchesExactBengaliRequirement() {
-        assertEquals("হ্যাঁ, বলো।", BackgroundCommandPolicy.WAKE_RESPONSE_PHRASE)
+    fun stopAckPhraseMatchesExactBengaliRequirement() {
         assertEquals("ঠিক আছে।", BackgroundCommandPolicy.STOP_ACK_PHRASE)
     }
 
     @Test
-    fun wakeWordTransitionsToVoiceOnlyGreetingWithoutOpeningActivityOrPostingNotification() {
+    fun wakeWordTransitionsDirectlyToContinuousCommandModeWithoutOpeningActivityOrPostingNotification() {
         val t1 = BackgroundCommandPolicy.reduce(
             BackgroundAssistantMode.WAKE_WORD_LISTENING,
             BackgroundAssistantEvent.WakeWordDetected()
         )
-        assertEquals(BackgroundAssistantMode.WAKE_GREETING, t1.nextMode)
-        assertEquals("হ্যাঁ, বলো।", t1.spokenGreeting)
+        assertEquals(BackgroundAssistantMode.CONTINUOUS_COMMAND_MODE, t1.nextMode)
         assertFalse("MainActivity must NEVER auto-open on wake word", t1.shouldOpenActivity)
         assertFalse("Wake response notification must NEVER be posted", t1.shouldPostWakeNotification)
-        assertFalse(t1.shouldStartContinuousMic)
-
-        val t2 = BackgroundCommandPolicy.reduce(
-            t1.nextMode,
-            BackgroundAssistantEvent.WakeGreetingCompleted
-        )
-        assertEquals(BackgroundAssistantMode.CONTINUOUS_COMMAND_MODE, t2.nextMode)
-        assertFalse(t2.shouldOpenActivity)
-        assertFalse(t2.shouldPostWakeNotification)
-        assertTrue("Continuous command mode mic must start after greeting", t2.shouldStartContinuousMic)
+        assertTrue("Continuous command mode mic must start immediately on wake", t1.shouldStartContinuousMic)
     }
 
     @Test
@@ -254,38 +243,62 @@ class BackgroundVoiceAssistantTest {
 
     @Test
     fun fullContinuousCommandSessionReturnsCleanlyToWakeWordListeningOnStopPhrase() {
-        // Wake detected -> Voice greeting "হ্যাঁ, বলো।"
+        // Wake detected -> Continuous Command Mode directly with command mic active
         val t1 = BackgroundCommandPolicy.reduce(
             BackgroundAssistantMode.WAKE_WORD_LISTENING,
             BackgroundAssistantEvent.WakeWordDetected()
         )
-        assertEquals(BackgroundAssistantMode.WAKE_GREETING, t1.nextMode)
-        assertEquals("হ্যাঁ, বলো।", t1.spokenGreeting)
+        assertEquals(BackgroundAssistantMode.CONTINUOUS_COMMAND_MODE, t1.nextMode)
+        assertTrue(t1.shouldStartContinuousMic)
         assertFalse(t1.shouldOpenActivity)
         assertFalse(t1.shouldPostWakeNotification)
 
-        // Greeting finishes -> Continuous Command Mode with command mic active
-        val t2 = BackgroundCommandPolicy.reduce(
-            t1.nextMode,
-            BackgroundAssistantEvent.WakeGreetingCompleted
-        )
-        assertEquals(BackgroundAssistantMode.CONTINUOUS_COMMAND_MODE, t2.nextMode)
-        assertTrue(t2.shouldStartContinuousMic)
-
         // Consecutive commands keep Continuous Command Mode alive
-        val t3 = BackgroundCommandPolicy.reduce(t2.nextMode, BackgroundAssistantEvent.CommandCompleted)
+        val t2 = BackgroundCommandPolicy.reduce(t1.nextMode, BackgroundAssistantEvent.CommandCompleted)
+        assertEquals(BackgroundAssistantMode.CONTINUOUS_COMMAND_MODE, t2.nextMode)
+        val t3 = BackgroundCommandPolicy.reduce(t2.nextMode, BackgroundAssistantEvent.GeminiTurnCompleted)
         assertEquals(BackgroundAssistantMode.CONTINUOUS_COMMAND_MODE, t3.nextMode)
-        val t4 = BackgroundCommandPolicy.reduce(t3.nextMode, BackgroundAssistantEvent.GeminiTurnCompleted)
-        assertEquals(BackgroundAssistantMode.CONTINUOUS_COMMAND_MODE, t4.nextMode)
 
         // Explicit Bengali/English stop phrase returns to WAKE_WORD_LISTENING with "ঠিক আছে।"
         assertTrue(BackgroundCommandPolicy.isStopCommandModePhrase("ধন্যবাদ জনি"))
         assertTrue(BackgroundCommandPolicy.isStopCommandModePhrase("ঘুমাও জনি"))
         assertTrue(BackgroundCommandPolicy.isStopCommandModePhrase("Stop Listening"))
-        val t5 = BackgroundCommandPolicy.reduce(t4.nextMode, BackgroundAssistantEvent.StopPhraseDetected)
-        assertEquals(BackgroundAssistantMode.WAKE_WORD_LISTENING, t5.nextMode)
-        assertEquals("ঠিক আছে।", t5.spokenFarewell)
-        assertTrue(t5.shouldResumeWakeWord)
-        assertTrue(t5.shouldStopBackgroundLive)
+        val t4 = BackgroundCommandPolicy.reduce(t3.nextMode, BackgroundAssistantEvent.StopPhraseDetected)
+        assertEquals(BackgroundAssistantMode.WAKE_WORD_LISTENING, t4.nextMode)
+        assertEquals("ঠিক আছে।", t4.spokenFarewell)
+        assertTrue(t4.shouldResumeWakeWord)
+        assertTrue(t4.shouldStopBackgroundLive)
+    }
+
+    @Test
+    fun sevenSecondNoSpeechTimeoutAndAssistantResponseCompletionResumeWakeWordAutomatically() {
+        assertEquals(7000L, BackgroundCommandPolicy.COMMAND_NO_SPEECH_TIMEOUT_MS)
+
+        // Localized wake greeting strings match exact Bengali / English / Hindi specs
+        assertEquals("হ্যাঁ বলো", BackgroundCommandPolicy.localizedWakeGreetingText("bn-BD"))
+        assertEquals("Yes, tell me", BackgroundCommandPolicy.localizedWakeGreetingText("en-US"))
+        assertEquals("हाँ, बताइए", BackgroundCommandPolicy.localizedWakeGreetingText("hi-IN"))
+
+        // 7-second no-speech timeout restores standby and resumes wake word cleanly
+        val afterTimeout = BackgroundCommandPolicy.reduce(
+            BackgroundAssistantMode.CONTINUOUS_COMMAND_MODE,
+            BackgroundAssistantEvent.CommandNoSpeechTimeout
+        )
+        assertEquals(BackgroundAssistantMode.WAKE_WORD_LISTENING, afterTimeout.nextMode)
+        assertTrue(afterTimeout.shouldStopBackgroundLive)
+        assertTrue(afterTimeout.shouldResumeWakeWord)
+        assertNull(afterTimeout.spokenFarewell)
+        assertFalse(afterTimeout.shouldOpenActivity)
+
+        // After assistant finishes speaking response, automatically returns to passive wake listening
+        val afterPlayback = BackgroundCommandPolicy.reduce(
+            BackgroundAssistantMode.CONTINUOUS_COMMAND_MODE,
+            BackgroundAssistantEvent.AssistantResponseCompleted
+        )
+        assertEquals(BackgroundAssistantMode.WAKE_WORD_LISTENING, afterPlayback.nextMode)
+        assertTrue(afterPlayback.shouldStopBackgroundLive)
+        assertTrue(afterPlayback.shouldResumeWakeWord)
+        assertNull(afterPlayback.spokenFarewell)
+        assertFalse(afterPlayback.shouldOpenActivity)
     }
 }

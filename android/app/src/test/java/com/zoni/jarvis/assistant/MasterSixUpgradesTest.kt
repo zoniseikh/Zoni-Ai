@@ -61,10 +61,17 @@ class MasterSixUpgradesTest {
                 nowMs = 10_000L
             )
         )
+        assertFalse(
+            WakeWordLifecycleGuard.shouldAcceptWakeTrigger(
+                currentState = VoiceLifecycleState.GREETING,
+                lastAcceptedAtMs = 0L,
+                nowMs = 10_000L
+            )
+        )
         assertTrue(WakeWordLifecycleGuard.isTelecomAudioModeBusy(AudioManager.MODE_IN_CALL))
         assertTrue(WakeWordLifecycleGuard.isTelecomAudioModeBusy(AudioManager.MODE_IN_COMMUNICATION))
         assertFalse(WakeWordLifecycleGuard.isTelecomAudioModeBusy(AudioManager.MODE_NORMAL))
-        assertEquals(600L, WakeWordLifecycleGuard.computeMicRecoveryBackoffMs(0))
+        assertEquals(400L, WakeWordLifecycleGuard.computeMicRecoveryBackoffMs(0))
         assertEquals(6000L, WakeWordLifecycleGuard.computeMicRecoveryBackoffMs(10))
     }
 

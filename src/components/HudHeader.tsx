@@ -21,6 +21,8 @@ import {
   Bell,
   Settings,
   PhoneCall,
+  Camera,
+  CloudRain,
 } from 'lucide-react';
 
 import { WsConnectionStatus } from '../utils/liveSessionProtocol';
@@ -37,6 +39,8 @@ interface HudHeaderProps {
   onOpenApkModal?: () => void;
   onOpenCallingModal?: () => void;
   onOpenPermissionsModal?: () => void;
+  onOpenScreenshotModal?: () => void;
+  onOpenWeatherModal?: () => void;
   onSelectLanguage: (lang: SupportedLanguage) => void;
   onToggleAutoPlay: () => void;
   onToggleVoiceMute: () => void;
@@ -54,6 +58,8 @@ export const HudHeader: React.FC<HudHeaderProps> = ({
   onOpenApkModal,
   onOpenCallingModal,
   onOpenPermissionsModal,
+  onOpenScreenshotModal,
+  onOpenWeatherModal,
   onSelectLanguage,
   onToggleAutoPlay,
   onToggleVoiceMute,
@@ -355,6 +361,40 @@ export const HudHeader: React.FC<HudHeaderProps> = ({
 
         {/* Direct PWA Install Button (renders when installable / iOS) */}
         <PWAInstallButton />
+
+        {/* Screenshot & Live Vision Button */}
+        {onOpenScreenshotModal && (
+          <button
+            type="button"
+            onClick={() => {
+              if (vitals.soundFxEnabled) playProceduralSfx('click');
+              onOpenScreenshotModal();
+            }}
+            aria-label="Open Screenshot and Live Vision"
+            className="flex items-center gap-1.5 px-2 sm:px-2.5 py-1 rounded-lg border border-cyan-500/40 bg-cyan-950/40 hover:bg-cyan-900/50 text-cyan-200 text-xs font-hud tracking-wider transition-all shadow-[0_0_10px_rgba(6,182,212,0.2)]"
+            title="Capture Screenshot, Save, Share & Analyze with Gemini Vision"
+          >
+            <Camera className="w-3.5 h-3.5 text-cyan-300" />
+            <span className="hidden xl:inline">SCREENSHOT</span>
+          </button>
+        )}
+
+        {/* Live Weather Intelligence Button */}
+        {onOpenWeatherModal && (
+          <button
+            type="button"
+            onClick={() => {
+              if (vitals.soundFxEnabled) playProceduralSfx('click');
+              onOpenWeatherModal();
+            }}
+            aria-label="Open Live Weather Intelligence"
+            className="flex items-center gap-1.5 px-2 sm:px-2.5 py-1 rounded-lg border border-sky-500/40 bg-sky-950/40 hover:bg-sky-900/50 text-sky-200 text-xs font-hud tracking-wider transition-all shadow-[0_0_10px_rgba(14,165,233,0.2)]"
+            title="Live Weather, Rain Probability & 7-Day Forecast"
+          >
+            <CloudRain className="w-3.5 h-3.5 text-sky-300" />
+            <span className="hidden xl:inline">WEATHER</span>
+          </button>
+        )}
 
         {/* Android SIM Calling Hub Button */}
         {onOpenCallingModal && (

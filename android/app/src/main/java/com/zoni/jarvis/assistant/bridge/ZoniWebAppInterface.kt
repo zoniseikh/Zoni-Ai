@@ -131,52 +131,13 @@ class ZoniWebAppInterface(
     }
 
     @JavascriptInterface
-    fun setWakeAliasesJson(aliasesJson: String): String {
-        return try {
-            val arr = JSONArray(aliasesJson)
-            val parsed: Set<String> = buildSet<String> {
-                for (i in 0 until arr.length()) {
-                    val v = arr.optString(i, "").trim()
-                    if (v.isNotEmpty()) add(v)
-                }
-            }
-            com.zoni.jarvis.assistant.service.ZoniForegroundService.updateWakeConfiguration(
-                context = context,
-                enabledAliases = parsed
-            )
-        } catch (e: Exception) {
-            val snap = com.zoni.jarvis.assistant.service.ZoniForegroundService.getCurrentStatusSnapshot(context)
-            JSONObject()
-                .put("success", false)
-                .put("status", "invalid_aliases")
-                .put("message", "Could not parse wake aliases: ${e.javaClass.simpleName}")
-                .put("snapshot", JSONObject(snap.toJson()))
-                .toString()
-        }
-    }
-
-    @JavascriptInterface
     fun setWakeConfigJson(configJson: String): String {
         return try {
             val obj = JSONObject(configJson)
             val phrase = obj.optString("wakePhrase", "").trim().takeIf { it.isNotEmpty() }
-            val aliases: Set<String>? = if (obj.has("enabledAliases")) {
-                val arr = obj.optJSONArray("enabledAliases")
-                buildSet<String> {
-                    if (arr != null) {
-                        for (i in 0 until arr.length()) {
-                            val v = arr.optString(i, "").trim()
-                            if (v.isNotEmpty()) add(v)
-                        }
-                    }
-                }
-            } else {
-                null
-            }
             com.zoni.jarvis.assistant.service.ZoniForegroundService.updateWakeConfiguration(
                 context = context,
-                wakePhrase = phrase,
-                enabledAliases = aliases
+                wakePhrase = phrase
             )
         } catch (e: Exception) {
             val snap = com.zoni.jarvis.assistant.service.ZoniForegroundService.getCurrentStatusSnapshot(context)
@@ -196,8 +157,7 @@ class ZoniWebAppInterface(
         }
         return com.zoni.jarvis.assistant.service.ZoniForegroundService.startWakeWordListening(
             context = context,
-            wakePhrase = preferences.getWakePhraseSync(),
-            enabledAliases = preferences.getEnabledWakeAliasesSync()
+            wakePhrase = preferences.getWakePhraseSync()
         )
     }
 
@@ -253,7 +213,8 @@ class ZoniWebAppInterface(
                 languageCode = obj.optString("languageCode", "").takeIf { it.isNotBlank() },
                 modeId = obj.optString("modeId", "").takeIf { it.isNotBlank() },
                 voiceId = obj.optString("voiceId", "").takeIf { it.isNotBlank() },
-                voiceMuted = if (obj.has("voiceMuted")) obj.optBoolean("voiceMuted", false) else null
+                voiceMuted = if (obj.has("voiceMuted")) obj.optBoolean("voiceMuted", false) else null,
+                strictAnswerMode = if (obj.has("strictAnswerMode")) obj.optBoolean("strictAnswerMode", true) else null
             )
             true
         } catch (_: Exception) {
@@ -492,6 +453,76 @@ class ZoniWebAppInterface(
     fun stopScreenCapture(): Boolean {
         ScreenCaptureManager.stopCapture(context)
         return true
+    }
+
+    @JavascriptInterface
+    fun saveScreenshotToGalleryJson(base64Jpeg: String): String {
+        val res = ScreenCaptureManager.saveScreenshotToGallery(context, base64Jpeg)
+        return JSONObject()
+            .put("success", res.success)
+            .put("savedPath", res.savedPath)
+            .put("message", res.message)
+            .put("error", res.error)
+            .toString()
+    }
+
+    @JavascriptInterface
+    fun shareScreenshotJson(base64Jpeg: String): String {
+        val res = ScreenCaptureManager.shareScreenshot(context, base64Jpeg)
+        return JSONObject()
+            .put("success", res.success)
+            .put("savedPath", res.savedPath)
+            .put("message", res.message)
+            .put("error", res.error)
+            .toString()
+    }
+
+    @JavascriptInterface
+    fun getStrictAnswerMode(): Boolean = preferences.isStrictAnswerModeSync()
+
+    @JavascriptInterface
+    fun setStrictAnswerMode(enabled: Boolean): Boolean = preferences.setStrictAnswerModeSync(enabled)
+
+    @JavascriptInterface
+    fun getVolumeButtonGestureConfigJson(): String {
+        return JSONObject()
+            .put("enabled", preferences.isVolumeButtonGestureEnabledSync())
+            .put("gestureType", preferences.getVolumeButtonGestureTypeSync())
+            .put("accessibilityConnected", ZoniAccessibilityService.isConnected())
+            .put("foregroundServiceRunning", com.zoni.jarvis.assistant.service.ZoniForegroundService.isServiceRunning)
+            .put("backgroundCommandModeActive", com.zoni.jarvis.assistant.service.ZoniForegroundService.isBackgroundCommandModeActive())
+            .toString()
+    }
+
+    @JavascriptInterface
+    fun setVolumeButtonGestureConfigJson(configJson: String): String {
+        try {
+            val obj = JSONObject(configJson)
+            if (obj.has("enabled")) {
+                preferences.setVolumeButtonGestureEnabledSync(obj.optBoolean("enabled", true))
+            }
+            if (obj.has("gestureType")) {
+                preferences.setVolumeButtonGestureTypeSync(obj.optString("gestureType", "double_volume_up"))
+            }
+        } catch (_: Exception) {
+            // keep existing valid configuration
+        }
+        return getVolumeButtonGestureConfigJson()
+    }
+
+    @JavascriptInterface
+    fun activateBackgroundCommandModeJson(source: String): String {
+        val ok = com.zoni.jarvis.assistant.service.ZoniForegroundService.activateBackgroundCommandModeFromGesture(
+            context = context,
+            sourceLabel = source.ifBlank { "manual_background" }
+        )
+        val snap = com.zoni.jarvis.assistant.service.ZoniForegroundService.getCurrentStatusSnapshot(context)
+        return JSONObject()
+            .put("success", ok)
+            .put("status", if (ok) "background_command_activating" else "failed")
+            .put("message", if (ok) "Background command mode activated without opening dashboard." else snap.lastError.ifBlank { "Could not activate background command mode." })
+            .put("snapshot", JSONObject(snap.toJson()))
+            .toString()
     }
 
     @JavascriptInterface

@@ -7,8 +7,8 @@ import {
   formatLocalizedActionOutcome,
 } from './assistantActionRegistry.ts';
 
-test('Category A & C & E: Registry declares all 36 allowlisted Android personal assistant tools', () => {
-  assert.equal(ASSISTANT_TOOL_SPECS.length, 36);
+test('Category A & C & E: Registry declares all 41 allowlisted Android personal assistant tools', () => {
+  assert.equal(ASSISTANT_TOOL_SPECS.length, 41);
   const expectedTools = [
     'list_installed_apps',
     'open_app',

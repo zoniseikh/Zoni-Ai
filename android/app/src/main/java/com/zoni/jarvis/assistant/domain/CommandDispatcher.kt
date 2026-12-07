@@ -80,6 +80,24 @@ class CommandDispatcher {
             return VoiceCommand.ToggleFlashlight(enable = false)
         }
 
+        // 2. Screenshot capture ("স্ক্রিনশট নাও", "Take a screenshot", "स्क्रीनशॉट लो")
+        if (isScreenshotCommand(lower)) {
+            val save = lower.contains("save") || lower.contains("সেভ") || lower.contains("গ্যালারি")
+            return VoiceCommand.TakeScreenshot(saveToGallery = save)
+        }
+
+        // 2a. Live Weather query ("আজ বৃষ্টি হবে?", "What's the weather today?", "কলকাতার আবহাওয়া")
+        val weatherCmd = parseWeatherCommand(cleaned, lower)
+        if (weatherCmd != null) {
+            return weatherCmd
+        }
+
+        // 2a2. WhatsApp Delete Single Message vs Delete Whole Chat (strictly separated workflows!)
+        val waDeleteCmd = parseWhatsAppDeleteCommand(cleaned, lower)
+        if (waDeleteCmd != null) {
+            return waDeleteCmd
+        }
+
         // 2. Screen Query ("আমার স্ক্রিনে কী লেখা আছে?", "এই স্ক্রিনে কী আছে পড়ে শোনাও।", "What is on my screen?")
         if (isScreenQuery(lower)) {
             return VoiceCommand.ScreenQuery(cleaned)
@@ -137,6 +155,12 @@ class CommandDispatcher {
         val contactCall = parseContactCall(cleaned)
         if (contactCall != null) {
             return contactCall
+        }
+
+        // 8a. Contact Phone Number Lookup ("রাহুলের নম্বর বলো", "What is Rahul's phone number?")
+        val contactNumberLookup = parseContactNumberLookup(cleaned)
+        if (contactNumberLookup != null) {
+            return contactNumberLookup
         }
 
         // 8b. Reminders ("একটা Reminder তৈরি করো", "কাল সকাল ৮টায় ওষুধ খাওয়ার রিমাইন্ডার তৈরি করো", "Remind me to call mom")
@@ -663,6 +687,102 @@ class CommandDispatcher {
             .replace(Regex("[.,?!;:।\\-_]"), " ")
             .replace(Regex("\\s+"), " ")
             .lowercase()
+    }
+
+    private fun isScreenshotCommand(lower: String): Boolean {
+        return Regex(
+            "(?:take\\s+(?:a\\s+)?screenshot|capture\\s+(?:the\\s+)?screen|screenshot\\s*(?:নাও|তুলো|করো|দাও|লো)|স্ক্রিনশট\\s*(?:নাও|তুলো|করো|দাও|সেভ)|स्क्रीनशॉट\\s*(?:लो|ले\\s*लो|निकालो))",
+            RegexOption.IGNORE_CASE
+        ).containsMatchIn(lower)
+    }
+
+    private fun parseWeatherCommand(raw: String, lower: String): VoiceCommand.GetWeather? {
+        val weatherKeyword = Regex(
+            "(?:weather|forecast|temperature|rain\\s+today|will\\s+it\\s+rain|umbrella|storm\\s+alert|আবহাওয়া|আবহাওয়া|বৃষ্টি\\s*হবে|বৃষ্টি\\s*পড়বে|তাপমাত্রা|ছাতা\\s*নেব|ঝড়\\s*হবে|मौसम|बारिश\\s*होगी|तापमान)",
+            RegexOption.IGNORE_CASE
+        )
+        if (!weatherKeyword.containsMatchIn(lower)) return null
+
+        val scope = when {
+            Regex("(?:week|7\\s*day|seven\\s*day|সপ্তাহ|৭\\s*দিন|সাত\\s*দিন|हफ्ते|7\\s*दिन)", RegexOption.IGNORE_CASE).containsMatchIn(lower) -> "week"
+            Regex("(?:tomorrow|আগামীকাল|কালকের|কাল\\s*বৃষ্টি|कल\\s*का)", RegexOption.IGNORE_CASE).containsMatchIn(lower) -> "tomorrow"
+            Regex("(?:rain|umbrella|বৃষ্টি|ছাতা|बारिश)", RegexOption.IGNORE_CASE).containsMatchIn(lower) -> "rain"
+            Regex("(?:temperature|temp|তাপমাত্রা|গরম|ঠান্ডা|तापमान)", RegexOption.IGNORE_CASE).containsMatchIn(lower) -> "temperature"
+            else -> "today"
+        }
+
+        val cityEn = Regex("(?:weather|forecast|temperature|rain)\\s+(?:in|for|at)\\s+([A-Za-z\\s]{2,32})", RegexOption.IGNORE_CASE)
+            .find(raw)?.groupValues?.get(1)?.trim()
+            ?.replace(Regex("\\s+(?:today|tomorrow|now|this\\s+week)$", RegexOption.IGNORE_CASE), "")
+            ?.trim()
+            .orEmpty()
+        val cityBn = Regex("^([\\p{L}\\s]{2,28}?)(?:এর|র|-এর)\\s*(?:আবহাওয়া|আবহাওয়া|তাপমাত্রা|বৃষ্টি)", RegexOption.IGNORE_CASE)
+            .find(raw)?.groupValues?.get(1)?.trim()
+            ?.takeIf { !Regex("^(?:আজ|আজকে|কাল|আগামীকাল|এখন)$").matches(it) }
+            .orEmpty()
+        return VoiceCommand.GetWeather(city = cityEn.ifBlank { cityBn }, scope = scope)
+    }
+
+    private fun parseWhatsAppDeleteCommand(raw: String, lower: String): VoiceCommand? {
+        val isDeleteIntent = Regex("(?:delete|remove|ডিলিট|মুছে\\s*ফেলো|মুছে\\s*দাও|ডিলিট\\s*করো|डिलीट|हटाओ)", RegexOption.IGNORE_CASE)
+            .containsMatchIn(lower)
+        if (!isDeleteIntent) return null
+
+        val scope = if (Regex("(?:for\\s+everyone|সবার\\s*জন্য|সবাইকে|সবার\\s*কাছ|सभी\\s*के\\s*लिए)", RegexOption.IGNORE_CASE).containsMatchIn(lower)) {
+            "delete_for_everyone"
+        } else {
+            "delete_for_me"
+        }
+
+        // Strictly separate SINGLE MESSAGE deletion from WHOLE CHAT deletion!
+        val mentionsMessage = Regex("(?:message|মেসেজ|ম্যাসেজ|ম্যাসেজটা|মেসেজটা|মেসেজটি|मैसेज|संदेश)", RegexOption.IGNORE_CASE)
+            .containsMatchIn(lower)
+        val mentionsChat = Regex("(?:(?:entire|whole|full)\\s+chat|\\bchat\\b|conversation|চ্যাটটা|চ্যাটটি|পুরো\\s*চ্যাট|সম্পূর্ণ\\s*চ্যাট|चैट)", RegexOption.IGNORE_CASE)
+            .containsMatchIn(lower)
+
+        if (mentionsMessage) {
+            val quoted = Regex("[\"'“”](.+?)[\"'“”]").find(raw)?.groupValues?.get(1)?.trim().orEmpty()
+            val selectLast = quoted.isBlank() || Regex("(?:last|latest|this|শেষ|এই|শেষের|আগের|आखिरी|यह)", RegexOption.IGNORE_CASE).containsMatchIn(lower)
+            return VoiceCommand.DeleteWhatsAppMessage(
+                messageQuery = quoted,
+                selectLastMessage = selectLast,
+                scope = scope
+            )
+        }
+
+        if (mentionsChat) {
+            val enContact = Regex("(?:delete|remove)\\s+(?:the\\s+|entire\\s+|whole\\s+|full\\s+)?(?:whatsapp\\s+)?(?:chat|conversation)\\s+(?:with|of)\\s+(.+?)[.,?!]*$", RegexOption.IGNORE_CASE)
+                .find(raw)?.groupValues?.get(1)?.trim()
+                ?: Regex("(?:delete|remove)\\s+(.+?)(?:'s|’s)\\s+(?:whatsapp\\s+)?(?:chat|conversation)[.,?!]*$", RegexOption.IGNORE_CASE)
+                    .find(raw)?.groupValues?.get(1)?.trim()
+                ?: ""
+            val bnContact = Regex("^(?:(?:whatsapp|হোয়াটসঅ্যাপ)(?:-?এ|\\s*এ)\\s+)?(.+?)(?:এর|র|-এর)?\\s*(?:পুরো\\s*|সম্পূর্ণ\\s*)?(?:চ্যাট|chat)(?:টা|টি)?\\s*(?:ডিলিট|মুছে)", RegexOption.IGNORE_CASE)
+                .find(raw)?.groupValues?.get(1)?.trim()
+                .orEmpty()
+            val contact = com.zoni.jarvis.assistant.service.MultilingualNameMatcher.cleanPersonQuery(
+                enContact.ifBlank { bnContact }
+            )
+            if (contact.isNotBlank()) {
+                return VoiceCommand.DeleteWhatsAppChat(contactName = contact)
+            }
+        }
+        return null
+    }
+
+    private fun parseContactNumberLookup(raw: String): VoiceCommand.LookupContactNumber? {
+        val en = Regex("(?:what\\s+is|tell\\s+me|find|show|give\\s+me)\\s+(.+?)(?:'s|’s)?\\s+(?:phone\\s+|mobile\\s+|contact\\s+)?number[.,?!]*$", RegexOption.IGNORE_CASE)
+            .find(raw)
+        if (en != null && en.groupValues[1].isNotBlank()) {
+            val person = com.zoni.jarvis.assistant.service.MultilingualNameMatcher.cleanPersonQuery(en.groupValues[1])
+            if (person.isNotBlank()) return VoiceCommand.LookupContactNumber(person)
+        }
+        val bn = Regex("^(?:আমার\\s+)?(.+?)(?:এর|র|-এর)\\s*(?:ফোন\\s*|মোবাইল\\s*|কন্টাক্ট\\s*)?(?:নম্বর|নাম্বার)(?:টা|টি)?\\s*(?:কত|কী|কি|বলো|দাও|খুঁজে\\s*দাও|দেখাও)[.,?!।]*$", RegexOption.IGNORE_CASE)
+            .find(raw)
+        if (bn != null && bn.groupValues[1].isNotBlank()) {
+            val person = com.zoni.jarvis.assistant.service.MultilingualNameMatcher.cleanPersonQuery(bn.groupValues[1])
+            if (person.isNotBlank()) return VoiceCommand.LookupContactNumber(person)
+        }
+        return null
     }
 
     private fun isScreenQuery(lower: String): Boolean {

@@ -260,7 +260,6 @@ class MainActivity : ComponentActivity() {
                 val payload = JSONObject()
                     .put("wakePhrase", event.wakePhrase)
                     .put("matchedVariant", event.matchedVariant)
-                    .put("matchedAliasId", event.matchedAliasId)
                     .put("confidence", event.confidence.toDouble())
                     .put("remainingCommand", event.remainingCommand)
                     .put("detectedAtMs", event.detectedAtMs)

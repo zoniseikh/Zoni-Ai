@@ -270,7 +270,12 @@ class LocalCommandRouter(
             is VoiceCommand.ToggleFlashlight,
             is VoiceCommand.OpenSettings,
             is VoiceCommand.CreateReminder,
-            is VoiceCommand.ListUpcomingTasks -> true
+            is VoiceCommand.ListUpcomingTasks,
+            is VoiceCommand.TakeScreenshot,
+            is VoiceCommand.GetWeather,
+            is VoiceCommand.DeleteWhatsAppMessage,
+            is VoiceCommand.DeleteWhatsAppChat,
+            is VoiceCommand.LookupContactNumber -> true
             else -> false
         }
 
@@ -284,7 +289,9 @@ class LocalCommandRouter(
             is VoiceCommand.ClickWhatsAppContact,
             is VoiceCommand.OpenWhatsAppChat,
             is VoiceCommand.TypeWhatsAppMessage,
-            is VoiceCommand.VerifyWhatsAppSend -> VoicePipelineStage.ACCESSIBILITY_INTERACTION
+            is VoiceCommand.VerifyWhatsAppSend,
+            is VoiceCommand.DeleteWhatsAppMessage,
+            is VoiceCommand.DeleteWhatsAppChat -> VoicePipelineStage.ACCESSIBILITY_INTERACTION
             else -> VoicePipelineStage.LOCAL_ACTION_DISPATCH
         }
     }

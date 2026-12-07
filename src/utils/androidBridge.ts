@@ -8,13 +8,10 @@
 
 import type { ToolExecutionReport } from './assistantActionRegistry';
 import {
-  DEFAULT_WAKE_WORD_ALIASES,
   DEFAULT_WAKE_WORD_CONFIG,
-  sanitizeWakeWordAliases,
   type CallControlActionResult,
   type IncomingCallStatusSnapshot,
   type VoiceLifecycleState,
-  type WakeWordAliasId,
   type WakeWordStatusSnapshot,
 } from './voiceLifecycle';
 
@@ -30,11 +27,10 @@ export interface NativeAndroidBridge {
   listInstalledAppsJson?: () => string;
   getRuntimeDiagnosticsJson?: () => string;
 
-  // On-Device JARVIS Wake Word ("Johnny" / "জনি") & 24-Hour Transparent Background Listening
+  // On-Device Wake Word & 24-Hour Transparent Background Listening
   getWakeWordStatusJson?: () => string;
   setWakeWordEnabled?: (enabled: boolean) => string;
   setWakePhrase?: (phrase: string) => string;
-  setWakeAliasesJson?: (aliasesJson: string) => string;
   setWakeConfigJson?: (configJson: string) => string;
   startBackgroundWakeWordJson?: () => string;
   stopBackgroundWakeWordJson?: () => string;
@@ -74,6 +70,13 @@ export interface NativeAndroidBridge {
   isScreenCaptureActive?: () => boolean;
   captureScreenFrameJson?: () => string;
   stopScreenCapture?: () => boolean;
+  saveScreenshotToGalleryJson?: (base64Jpeg: string) => string;
+  shareScreenshotJson?: (base64Jpeg: string) => string;
+  getStrictAnswerMode?: () => boolean;
+  setStrictAnswerMode?: (enabled: boolean) => boolean;
+  getVolumeButtonGestureConfigJson?: () => string;
+  setVolumeButtonGestureConfigJson?: (configJson: string) => string;
+  activateBackgroundCommandModeJson?: (source: string) => string;
   getVisibleScreenText?: () => string;
   readVisibleScreenDetailedJson?: () => string;
   performAccessibilityAction?: (command: string) => boolean;
@@ -911,53 +914,32 @@ export function stopNativeBackgroundWakeWord(): WakeWordBridgeResponse {
 }
 
 const LOCAL_WAKE_PHRASE_KEY = 'zoni_wake_phrase';
-const LOCAL_WAKE_ALIASES_KEY = 'zoni_wake_enabled_aliases';
 
 export function loadLocalWakePreferences(): {
   wakePhrase: string;
-  enabledAliases: WakeWordAliasId[];
 } {
   if (typeof window === 'undefined') {
     return {
       wakePhrase: DEFAULT_WAKE_WORD_CONFIG.wakePhrase,
-      enabledAliases: [...DEFAULT_WAKE_WORD_ALIASES],
     };
   }
   try {
     const savedPhrase =
       window.localStorage.getItem(LOCAL_WAKE_PHRASE_KEY)?.trim().slice(0, 32) ||
       DEFAULT_WAKE_WORD_CONFIG.wakePhrase;
-    const rawAliases = window.localStorage.getItem(LOCAL_WAKE_ALIASES_KEY);
-    let enabledAliases: WakeWordAliasId[] = [...DEFAULT_WAKE_WORD_ALIASES];
-    if (rawAliases !== null) {
-      const parsed = JSON.parse(rawAliases);
-      if (Array.isArray(parsed)) {
-        enabledAliases = sanitizeWakeWordAliases(parsed);
-      }
-    }
-    return { wakePhrase: savedPhrase, enabledAliases };
+    return { wakePhrase: savedPhrase };
   } catch {
     return {
       wakePhrase: DEFAULT_WAKE_WORD_CONFIG.wakePhrase,
-      enabledAliases: [...DEFAULT_WAKE_WORD_ALIASES],
     };
   }
 }
 
-function saveLocalWakePreferences(params: {
-  wakePhrase?: string;
-  enabledAliases?: readonly WakeWordAliasId[];
-}): void {
+function saveLocalWakePreferences(params: { wakePhrase?: string }): void {
   if (typeof window === 'undefined') return;
   try {
     if (params.wakePhrase !== undefined) {
       window.localStorage.setItem(LOCAL_WAKE_PHRASE_KEY, params.wakePhrase);
-    }
-    if (params.enabledAliases !== undefined) {
-      window.localStorage.setItem(
-        LOCAL_WAKE_ALIASES_KEY,
-        JSON.stringify(sanitizeWakeWordAliases(params.enabledAliases))
-      );
     }
   } catch {
     // ignore storage quota failures
@@ -987,36 +969,11 @@ export function setNativeWakePhrase(phrase: string): WakeWordBridgeResponse {
   }
 }
 
-export function setNativeWakeAliases(aliases: readonly WakeWordAliasId[]): WakeWordBridgeResponse {
-  const cleanAliases = sanitizeWakeWordAliases(aliases);
-  saveLocalWakePreferences({ enabledAliases: cleanAliases });
-  const bridge = getNativeAndroidBridge();
-  if (!bridge?.setWakeAliasesJson) {
-    return {
-      success: true,
-      status: 'saved_locally',
-      message: `Wake aliases saved (${cleanAliases.length} active).`,
-    };
-  }
-  try {
-    return JSON.parse(bridge.setWakeAliasesJson(JSON.stringify(cleanAliases))) as WakeWordBridgeResponse;
-  } catch {
-    return {
-      success: false,
-      status: 'parse_error',
-      message: 'Failed to update wake aliases on Android bridge.',
-    };
-  }
-}
-
 export function setNativeWakeConfig(config: {
   wakePhrase?: string;
-  enabledAliases?: readonly WakeWordAliasId[];
 }): WakeWordBridgeResponse {
   const cleanPhrase = config.wakePhrase?.trim().slice(0, 32) || undefined;
-  const cleanAliases =
-    config.enabledAliases !== undefined ? sanitizeWakeWordAliases(config.enabledAliases) : undefined;
-  saveLocalWakePreferences({ wakePhrase: cleanPhrase, enabledAliases: cleanAliases });
+  saveLocalWakePreferences({ wakePhrase: cleanPhrase });
   const bridge = getNativeAndroidBridge();
   if (!bridge?.setWakeConfigJson) {
     return {
@@ -1031,7 +988,6 @@ export function setNativeWakeConfig(config: {
       bridge.setWakeConfigJson(
         JSON.stringify({
           ...(cleanPhrase ? { wakePhrase: cleanPhrase } : {}),
-          ...(cleanAliases !== undefined ? { enabledAliases: cleanAliases } : {}),
         })
       )
     ) as WakeWordBridgeResponse;
@@ -1080,6 +1036,7 @@ export function syncAssistantSettingsToNative(settings: {
   modeId?: string;
   voiceId?: string;
   voiceMuted?: boolean;
+  strictAnswerMode?: boolean;
 }): boolean {
   const bridge = getNativeAndroidBridge();
   if (!bridge?.syncAssistantSettingsJson) return false;
@@ -1662,6 +1619,157 @@ export function clearNativeSpeakerVoiceprint(): boolean {
     return false;
   }
 }
+
+export interface NativeScreenshotActionResult {
+  success: boolean;
+  savedPath?: string;
+  message?: string;
+  error?: string;
+}
+
+export function saveNativeScreenshotToGallery(base64Jpeg: string): NativeScreenshotActionResult {
+  const bridge = getNativeAndroidBridge();
+  if (!bridge?.saveScreenshotToGalleryJson) {
+    return {
+      success: false,
+      error: 'Native Gallery save requires the Android APK.',
+    };
+  }
+  try {
+    const parsed = JSON.parse(bridge.saveScreenshotToGalleryJson(base64Jpeg));
+    return {
+      success: Boolean(parsed?.success),
+      savedPath: typeof parsed?.savedPath === 'string' ? parsed.savedPath : undefined,
+      message: typeof parsed?.message === 'string' ? parsed.message : undefined,
+      error: typeof parsed?.error === 'string' ? parsed.error : undefined,
+    };
+  } catch {
+    return { success: false, error: 'Failed to parse gallery save response.' };
+  }
+}
+
+export function shareNativeScreenshot(base64Jpeg: string): NativeScreenshotActionResult {
+  const bridge = getNativeAndroidBridge();
+  if (!bridge?.shareScreenshotJson) {
+    return {
+      success: false,
+      error: 'Native Android Share Sheet requires the Android APK.',
+    };
+  }
+  try {
+    const parsed = JSON.parse(bridge.shareScreenshotJson(base64Jpeg));
+    return {
+      success: Boolean(parsed?.success),
+      savedPath: typeof parsed?.savedPath === 'string' ? parsed.savedPath : undefined,
+      message: typeof parsed?.message === 'string' ? parsed.message : undefined,
+      error: typeof parsed?.error === 'string' ? parsed.error : undefined,
+    };
+  } catch {
+    return { success: false, error: 'Failed to parse Android share response.' };
+  }
+}
+
+export function getNativeStrictAnswerMode(): boolean | null {
+  const bridge = getNativeAndroidBridge();
+  if (!bridge?.getStrictAnswerMode) return null;
+  try {
+    return Boolean(bridge.getStrictAnswerMode());
+  } catch {
+    return null;
+  }
+}
+
+export function setNativeStrictAnswerMode(enabled: boolean): boolean {
+  const bridge = getNativeAndroidBridge();
+  if (!bridge?.setStrictAnswerMode) return false;
+  try {
+    return Boolean(bridge.setStrictAnswerMode(enabled));
+  } catch {
+    return false;
+  }
+}
+
+export type NativeVolumeGestureType =
+  | 'double_volume_up'
+  | 'volume_up_down_chord'
+  | 'long_press_volume_down';
+
+export interface NativeVolumeButtonGestureConfig {
+  enabled: boolean;
+  gestureType: NativeVolumeGestureType;
+  accessibilityConnected: boolean;
+  foregroundServiceRunning: boolean;
+  backgroundCommandModeActive: boolean;
+}
+
+export function getNativeVolumeButtonGestureConfig(): NativeVolumeButtonGestureConfig | null {
+  const bridge = getNativeAndroidBridge();
+  if (!bridge?.getVolumeButtonGestureConfigJson) return null;
+  try {
+    const parsed = JSON.parse(bridge.getVolumeButtonGestureConfigJson());
+    const rawType = String(parsed?.gestureType || 'double_volume_up');
+    const gestureType: NativeVolumeGestureType =
+      rawType === 'volume_up_down_chord' || rawType === 'long_press_volume_down'
+        ? rawType
+        : 'double_volume_up';
+    return {
+      enabled: Boolean(parsed?.enabled),
+      gestureType,
+      accessibilityConnected: Boolean(parsed?.accessibilityConnected),
+      foregroundServiceRunning: Boolean(parsed?.foregroundServiceRunning),
+      backgroundCommandModeActive: Boolean(parsed?.backgroundCommandModeActive),
+    };
+  } catch {
+    return null;
+  }
+}
+
+export function setNativeVolumeButtonGestureConfig(config: {
+  enabled?: boolean;
+  gestureType?: NativeVolumeGestureType;
+}): NativeVolumeButtonGestureConfig | null {
+  const bridge = getNativeAndroidBridge();
+  if (!bridge?.setVolumeButtonGestureConfigJson) return null;
+  try {
+    const raw = bridge.setVolumeButtonGestureConfigJson(JSON.stringify(config));
+    const parsed = JSON.parse(raw);
+    const rawType = String(parsed?.gestureType || config.gestureType || 'double_volume_up');
+    const gestureType: NativeVolumeGestureType =
+      rawType === 'volume_up_down_chord' || rawType === 'long_press_volume_down'
+        ? rawType
+        : 'double_volume_up';
+    return {
+      enabled: Boolean(parsed?.enabled),
+      gestureType,
+      accessibilityConnected: Boolean(parsed?.accessibilityConnected),
+      foregroundServiceRunning: Boolean(parsed?.foregroundServiceRunning),
+      backgroundCommandModeActive: Boolean(parsed?.backgroundCommandModeActive),
+    };
+  } catch {
+    return null;
+  }
+}
+
+export function activateNativeBackgroundCommandMode(source: string = 'volume_button'): WakeWordBridgeResponse {
+  const bridge = getNativeAndroidBridge();
+  if (!bridge?.activateBackgroundCommandModeJson) {
+    return {
+      success: false,
+      status: 'native_bridge_unavailable',
+      message: 'Silent background command mode requires the installed Android APK.',
+    };
+  }
+  try {
+    return JSON.parse(bridge.activateBackgroundCommandModeJson(source)) as WakeWordBridgeResponse;
+  } catch {
+    return {
+      success: false,
+      status: 'parse_error',
+      message: 'Failed to parse background command mode response.',
+    };
+  }
+}
+
 
 
 
