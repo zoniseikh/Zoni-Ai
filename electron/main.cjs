@@ -454,6 +454,7 @@ function registerIpcHandlers() {
 }
 
 async function createMainWindow() {
+  const isSmokeMode = process.env.ZONI_DESKTOP_SMOKE_TEST === '1';
   const devUrl = process.env.ZONI_DESKTOP_DEV_URL;
   let targetUrl = devUrl;
 
@@ -468,6 +469,7 @@ async function createMainWindow() {
     height: 820,
     minWidth: 960,
     minHeight: 640,
+    show: !isSmokeMode,
     title: 'ZONI AI — Jarvis MK-IX Desktop',
     backgroundColor: '#020617',
     icon: fs.existsSync(ICON_PATH) ? ICON_PATH : undefined,
@@ -504,6 +506,55 @@ async function createMainWindow() {
     return { action: 'deny' };
   });
 
+  if (isSmokeMode) {
+    const smokeTimeout = setTimeout(() => {
+      console.error('ZONI_ELECTRON_SMOKE_FAIL: Timed out waiting for renderer and preload verification.');
+      app.exit(1);
+    }, 20000);
+
+    mainWindow.webContents.on('render-process-gone', (_e, details) => {
+      clearTimeout(smokeTimeout);
+      console.error('ZONI_ELECTRON_SMOKE_FAIL: Renderer crashed:', details && details.reason);
+      app.exit(1);
+    });
+
+    await mainWindow.loadURL(targetUrl);
+
+    try {
+      const smokeResult = await mainWindow.webContents.executeJavaScript(`
+        (async () => {
+          const hasBridge = Boolean(window.ZoniDesktop && typeof window.ZoniDesktop.getPlatformInfo === 'function');
+          if (!hasBridge) {
+            return { ok: false, error: 'window.ZoniDesktop preload bridge missing' };
+          }
+          const info = await window.ZoniDesktop.getPlatformInfo();
+          const perms = await window.ZoniDesktop.getPermissions();
+          return {
+            ok: true,
+            title: document.title,
+            rootMounted: Boolean(document.getElementById('root')),
+            platform: info && info.platform,
+            electronVersion: info && info.electronVersion,
+            screenCaptureDefault: Boolean(perms && perms.screenCaptureAuthorized),
+          };
+        })()
+      `);
+      clearTimeout(smokeTimeout);
+      if (!smokeResult || !smokeResult.ok) {
+        console.error('ZONI_ELECTRON_SMOKE_FAIL:', JSON.stringify(smokeResult));
+        app.exit(1);
+        return;
+      }
+      console.log('ZONI_ELECTRON_SMOKE_OK:' + JSON.stringify(smokeResult));
+      app.exit(0);
+    } catch (err) {
+      clearTimeout(smokeTimeout);
+      console.error('ZONI_ELECTRON_SMOKE_FAIL:', err && err.message ? err.message : String(err));
+      app.exit(1);
+    }
+    return;
+  }
+
   await mainWindow.loadURL(targetUrl);
 
   mainWindow.on('closed', () => {
@@ -512,6 +563,9 @@ async function createMainWindow() {
 }
 
 function setupTrayAndShortcuts() {
+  if (process.env.ZONI_DESKTOP_SMOKE_TEST === '1') {
+    return;
+  }
   try {
     if (fs.existsSync(ICON_PATH)) {
       const trayIcon = nativeImage.createFromPath(ICON_PATH).resize({ width: 16, height: 16 });

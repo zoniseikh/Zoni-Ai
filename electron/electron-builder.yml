@@ -2,6 +2,7 @@ appId: com.zoni.jarvis.assistant
 productName: ZONI AI
 copyright: Copyright © 2026 Zoni Seikh
 asar: true
+npmRebuild: false
 directories:
   output: release/windows
 files:
@@ -32,6 +33,6 @@ nsis:
   createDesktopShortcut: true
   createStartMenuShortcut: true
   shortcutName: ZONI AI
-  artifactName: ZONI-AI-Setup-${version}-x64.exe
+  artifactName: ZONI-AI-Windows-Setup-x64.exe
 portable:
-  artifactName: ZONI-AI-Portable-${version}-x64.exe
+  artifactName: ZONI-AI-Windows-Portable-x64.exe

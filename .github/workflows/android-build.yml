@@ -33,7 +33,7 @@ jobs:
           cache: 'npm'
 
       - name: Install Frontend Dependencies
-        run: npm ci
+        run: npm ci --include=optional
 
       - name: Run Frontend Unit Tests & TypeScript Check
         run: |
@@ -211,47 +211,83 @@ jobs:
           node-version: '22'
           cache: 'npm'
 
-      - name: Install Dependencies
-        run: npm ci
-
-      - name: Run Unit Tests & TypeScript Check
-        run: |
-          npm test
-          npm run lint
-
-      - name: Build Frontend & Package Windows x64 Setup + Portable EXE
+      - name: Verify Node.js and npm Versions
         shell: pwsh
         run: |
-          npm run desktop:package
+          node -v
+          npm -v
+          node -p "process.platform + '-' + process.arch"
+
+      - name: Install Dependencies (with Windows x64 Optional Binaries)
+        shell: pwsh
+        run: |
+          npm ci --include=optional
+
+      - name: Verify TypeScript & Native Windows x64 Package Resolution
+        shell: pwsh
+        run: |
+          node scripts/desktop-smoke-test.mjs --verify-platform-deps
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Run All Unit Tests
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path release/windows | Out-Null
+          npm test 2>&1 | Tee-Object -FilePath release/windows/windows-test-report.txt
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Run TypeScript Check & Lint
+        shell: pwsh
+        run: |
+          npx tsc --noEmit
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          npm run lint
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Build React Frontend
+        shell: pwsh
+        run: |
+          npm run build
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Package Windows x64 Setup EXE & Portable EXE
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path release/windows | Out-Null
+          npx electron-builder --win nsis portable --x64 --config electron/electron-builder.yml --publish never 2>&1 | Tee-Object -FilePath release/windows/windows-build.log
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Validate Windows Installers & Run Desktop Smoke Tests
         shell: pwsh
         run: |
-          npm run desktop:verify-installer
+          node scripts/desktop-smoke-test.mjs --check-installer --launch-smoke
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Get-Content release/windows/desktop-build-report.md >> $env:GITHUB_STEP_SUMMARY
 
       - name: Upload Windows Setup EXE Installer
         uses: actions/upload-artifact@v4
         with:
-          name: ZONI-AI-Windows-Setup-EXE
-          path: release/windows/ZONI-AI-Setup-*-x64.exe
+          name: ZONI-AI-Windows-Setup-x64.exe
+          path: release/windows/ZONI-AI-Windows-Setup-x64.exe
           if-no-files-found: error
           retention-days: 14
 
       - name: Upload Windows Portable EXE
         uses: actions/upload-artifact@v4
         with:
-          name: ZONI-AI-Windows-Portable
-          path: release/windows/ZONI-AI-Portable-*-x64.exe
+          name: ZONI-AI-Windows-Portable-x64.exe
+          path: release/windows/ZONI-AI-Windows-Portable-x64.exe
           if-no-files-found: error
           retention-days: 14
 
-      - name: Upload Desktop Build & Smoke Test Reports
+      - name: Upload Windows Build Logs, Test Reports & Packaging Report
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: ZONI-AI-Desktop-Build-Reports
           path: |
+            release/windows/windows-build.log
+            release/windows/windows-test-report.txt
             release/windows/desktop-build-report.json
             release/windows/desktop-build-report.md
           if-no-files-found: ignore
