@@ -291,6 +291,10 @@ runCheck('Electron BrowserWindow security hardening verified', () => {
 
   const preloadSrc = fs.readFileSync(path.join(ROOT, 'electron/preload.cjs'), 'utf8');
   assert.match(preloadSrc, /contextBridge\.exposeInMainWorld\(['"]ZoniDesktop['"]/);
+  assert.match(preloadSrc, /isElectron:\s*true/, 'preload must expose isElectron: true on window.ZoniDesktop');
+  assert.match(preloadSrc, /getPlatformInfo\s*:/);
+  assert.match(preloadSrc, /getPermissions\s*:/);
+  assert.match(preloadSrc, /executeAction\s*:/);
   assert.doesNotMatch(
     preloadSrc,
     /require\s*\(\s*['"](?:child_process|fs|os|net|http|https|vm)['"]\s*\)/,

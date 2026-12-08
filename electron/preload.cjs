@@ -14,6 +14,7 @@
 const { contextBridge, ipcRenderer } = require('electron');
 
 const ZONI_DESKTOP_API = Object.freeze({
+  isElectron: true,
   getPlatformInfo: () => ipcRenderer.invoke('zoni-desktop:get-platform-info'),
   getPermissions: () => ipcRenderer.invoke('zoni-desktop:get-permissions'),
   setPermissions: (partial) => ipcRenderer.invoke('zoni-desktop:set-permissions', partial),

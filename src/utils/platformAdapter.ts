@@ -126,6 +126,7 @@ export interface DesktopExecutionRecord {
 }
 
 export interface DesktopBridgeApi {
+  readonly isElectron?: boolean;
   getPlatformInfo: () => Promise<DesktopPlatformInfo>;
   getPermissions: () => Promise<DesktopPermissionState>;
   setPermissions: (partial: Partial<DesktopPermissionState>) => Promise<DesktopPermissionState>;

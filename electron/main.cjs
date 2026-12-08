@@ -195,10 +195,25 @@ function startEmbeddedStaticServer() {
           res.end('Failed to read ZONI AI frontend asset.');
           return;
         }
-        res.writeHead(200, {
+        const headers = {
           'Content-Type': MIME_TYPES[ext] || 'application/octet-stream',
           'X-Content-Type-Options': 'nosniff',
-        });
+        };
+        if (ext === '.html') {
+          headers['Content-Security-Policy'] = [
+            "default-src 'self'",
+            "script-src 'self'",
+            "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com",
+            "font-src 'self' data: https://fonts.gstatic.com",
+            "img-src 'self' data: blob: https:",
+            "media-src 'self' data: blob:",
+            "connect-src 'self' http://127.0.0.1:* ws://127.0.0.1:* http://localhost:* ws://localhost:* https://generativelanguage.googleapis.com wss://generativelanguage.googleapis.com https://api.open-meteo.com https://geocoding-api.open-meteo.com https:",
+            "worker-src 'self' blob:",
+            "object-src 'none'",
+            "base-uri 'self'",
+          ].join('; ');
+        }
+        res.writeHead(200, headers);
         res.end(data);
       });
     });
@@ -553,6 +568,12 @@ async function createMainWindow() {
       });
     });
 
+    mainWindow.webContents.on('preload-error', (_e, preloadPath, err) => {
+      finishSmoke(false, {
+        error: `Preload script error (${preloadPath}): ${err && err.message ? err.message : String(err)}`,
+      });
+    });
+
     mainWindow.webContents.on('did-fail-load', (_e, errorCode, errorDescription, validatedURL) => {
       finishSmoke(false, {
         error: `Renderer failed to load ${validatedURL || targetUrl}: ${errorCode} ${errorDescription}`,
@@ -580,6 +601,9 @@ async function createMainWindow() {
             return {
               ok: false,
               error: 'window.ZoniDesktop preload bridge missing',
+              bridgePresent: Boolean(window.ZoniDesktop),
+              bridgeIsElectron: Boolean(window.ZoniDesktop && window.ZoniDesktop.isElectron === true),
+              bridgeKeys: window.ZoniDesktop ? Object.keys(window.ZoniDesktop) : [],
               nodeIntegrationDisabled,
               contextIsolationVerified,
               preloadBridgeLoaded,
