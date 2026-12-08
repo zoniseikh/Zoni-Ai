@@ -2553,7 +2553,7 @@ object WhatsAppDeletionEngine {
     ): Boolean {
         val clean = deletedChatName.trim()
         if (clean.isEmpty()) return false
-        val remainingRows = WhatsAppSmartContactEngine.collectContactRows(afterNodes)
+        val remainingRows = WhatsAppSmartContactEngine.collectVisibleChatRows(afterNodes)
         return remainingRows.none { MultilingualNameMatcher.matchesQuery(it.displayName, clean) }
     }
 }

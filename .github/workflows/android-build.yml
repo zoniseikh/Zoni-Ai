@@ -1,4 +1,4 @@
-name: ZONI AI Android APK Build
+name: ZONI AI Cross-Platform Build (Android APK + Windows EXE)
 
 on:
   push:
@@ -18,16 +18,14 @@ permissions:
 
 jobs:
   android-build:
-    name: Build ZONI AI APK
+    name: Build ZONI AI Android APK
     runs-on: ubuntu-latest
     timeout-minutes: 30
 
     steps:
-      # 1. Checkout source
       - name: Checkout Repository
         uses: actions/checkout@v4
 
-      # 2. Node.js 22 + npm cache (reproducible builds via committed package-lock.json)
       - name: Setup Node.js 22
         uses: actions/setup-node@v4
         with:
@@ -45,14 +43,12 @@ jobs:
       - name: Build React Dashboard & Sync into Android Assets
         run: npm run android:sync
 
-      # 3. Java 17 (compatible with AGP 8.5.2 & Gradle 8.7)
       - name: Setup JDK 17
         uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: '17'
 
-      # 4. Android SDK
       - name: Setup Android SDK
         uses: android-actions/setup-android@v4
         with:
@@ -60,11 +56,9 @@ jobs:
           accept-android-sdk-licenses: true
           log-accepted-android-sdk-licenses: false
 
-      # 5. Configure Gradle cache (uses project's own android/gradlew wrapper)
       - name: Setup Gradle Cache
         uses: gradle/actions/setup-gradle@v4
 
-      # 6. Verify Android SDK, Java 17, AndroidX & Gradle Wrapper
       - name: Verify Build Environment & Gradle Wrapper
         run: |
           chmod +x android/gradlew
@@ -74,7 +68,9 @@ jobs:
           java -version
           ./android/gradlew -p android --version
 
-      # 7. Run Android Unit Tests (always enabled — prints JUnit failure details on error)
+      - name: Compile Android Kotlin Sources
+        run: ./android/gradlew -p android --no-daemon :app:compileDebugKotlin --stacktrace
+
       - name: Run Android Unit Tests
         run: |
           set +e
@@ -102,8 +98,7 @@ jobs:
           if-no-files-found: ignore
           retention-days: 14
 
-      # 8. Build & Validate Debug APK (never requires signing secrets)
-      - name: Build Debug APK
+      - name: Build & Validate Debug APK
         run: |
           ./android/gradlew -p android --no-daemon :app:assembleDebug --stacktrace
           DEBUG_APK="android/app/build/outputs/apk/debug/app-debug.apk"
@@ -111,8 +106,7 @@ jobs:
           ls -lh "$DEBUG_APK"
           "$ANDROID_HOME/build-tools/34.0.0/aapt2" dump badging "$DEBUG_APK" | head -n 5
 
-      # 9. Build & Validate Release APK
-      - name: Build Release APK
+      - name: Build & Validate Release APK
         run: |
           ./android/gradlew -p android --no-daemon :app:assembleRelease --stacktrace
           ls -lh android/app/build/outputs/apk/release/
@@ -120,7 +114,6 @@ jobs:
           test -s "$RELEASE_APK"
           "$ANDROID_HOME/build-tools/34.0.0/aapt2" dump badging "$RELEASE_APK" | head -n 5
 
-      # 10. Sign Release APK only when valid signing secrets are configured (no secrets in if:)
       - name: Sign Release APK (if signing secrets are configured)
         shell: bash
         env:
@@ -142,7 +135,7 @@ jobs:
           if [ -z "$KEY_B64" ] || [ -z "$KS_PASS" ] || [ -z "$KEY_PASS" ] || [ -z "$KEY_ALIAS" ]; then
             echo "Signing secrets not configured; keeping unsigned Release APK."
             {
-              echo "### ZONI AI APK Build Summary"
+              echo "### ZONI AI Android APK Build Summary"
               echo "- **Debug APK**: Built and validated (\`app-debug.apk\`, installable directly on Android devices)"
               echo "- **Release APK**: Built **UNSIGNED** (\`app-release-unsigned.apk\`) because repository signing secrets are not configured."
             } >> "$GITHUB_STEP_SUMMARY"
@@ -180,14 +173,13 @@ jobs:
           "$BUILD_TOOLS/apksigner" verify --print-certs "$RELEASE_DIR/ZONI-AI-release.apk"
 
           {
-            echo "### ZONI AI APK Build Summary"
+            echo "### ZONI AI Android APK Build Summary"
             echo "- **Debug APK**: Built and validated (\`app-debug.apk\`)"
             echo "- **Release APK**: Built, **SIGNED**, and verified with \`apksigner\` (\`ZONI-AI-release.apk\`)"
           } >> "$GITHUB_STEP_SUMMARY"
 
           echo "Release APK signed and verified successfully."
 
-      # 11. Upload Debug APK
       - name: Upload Debug APK
         uses: actions/upload-artifact@v4
         with:
@@ -196,11 +188,71 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
-      # 12. Upload Release APK
       - name: Upload Release APK
         uses: actions/upload-artifact@v4
         with:
           name: ZONI-AI-Release-APK
           path: android/app/build/outputs/apk/release/*.apk
           if-no-files-found: error
+          retention-days: 14
+
+  windows-build:
+    name: Build ZONI AI Windows EXE
+    runs-on: windows-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Install Dependencies
+        run: npm ci
+
+      - name: Run Unit Tests & TypeScript Check
+        run: |
+          npm test
+          npm run lint
+
+      - name: Build Frontend & Package Windows x64 Setup + Portable EXE
+        shell: pwsh
+        run: |
+          npm run desktop:package
+
+      - name: Validate Windows Installers & Run Desktop Smoke Tests
+        shell: pwsh
+        run: |
+          npm run desktop:verify-installer
+          Get-Content release/windows/desktop-build-report.md >> $env:GITHUB_STEP_SUMMARY
+
+      - name: Upload Windows Setup EXE Installer
+        uses: actions/upload-artifact@v4
+        with:
+          name: ZONI-AI-Windows-Setup-EXE
+          path: release/windows/ZONI-AI-Setup-*-x64.exe
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Upload Windows Portable EXE
+        uses: actions/upload-artifact@v4
+        with:
+          name: ZONI-AI-Windows-Portable
+          path: release/windows/ZONI-AI-Portable-*-x64.exe
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Upload Desktop Build & Smoke Test Reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ZONI-AI-Desktop-Build-Reports
+          path: |
+            release/windows/desktop-build-report.json
+            release/windows/desktop-build-report.md
+          if-no-files-found: ignore
           retention-days: 14

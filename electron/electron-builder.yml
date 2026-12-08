@@ -1,0 +1,37 @@
+appId: com.zoni.jarvis.assistant
+productName: ZONI AI
+copyright: Copyright © 2026 Zoni Seikh
+asar: true
+directories:
+  output: release/windows
+files:
+  - dist/**/*
+  - electron/**/*.cjs
+  - public/pwa-192x192.png
+  - public/pwa-512x512.png
+  - package.json
+  - "!android/**"
+  - "!.github/**"
+  - "!src/**"
+  - "!scripts/**"
+  - "!**/*.test.*"
+  - "!**/__tests__/**"
+win:
+  icon: public/pwa-512x512.png
+  target:
+    - target: nsis
+      arch:
+        - x64
+    - target: portable
+      arch:
+        - x64
+nsis:
+  oneClick: false
+  perMachine: false
+  allowToChangeInstallationDirectory: true
+  createDesktopShortcut: true
+  createStartMenuShortcut: true
+  shortcutName: ZONI AI
+  artifactName: ZONI-AI-Setup-${version}-x64.exe
+portable:
+  artifactName: ZONI-AI-Portable-${version}-x64.exe

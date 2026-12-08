@@ -31,7 +31,7 @@ data class ZoniUserSettings(
     val wakePhrase: String = com.zoni.jarvis.assistant.wakeword.WakeWordConfig.DEFAULT_WAKE_PHRASE,
     val strictAnswerMode: Boolean = true,
     val volumeButtonGestureEnabled: Boolean = true,
-    val volumeButtonGestureType: String = DEFAULT_VOLUME_GESTURE_TYPE
+    val volumeButtonGestureType: String = ZoniPreferences.DEFAULT_VOLUME_GESTURE_TYPE
 )
 
 class ZoniPreferences(private val context: Context) {

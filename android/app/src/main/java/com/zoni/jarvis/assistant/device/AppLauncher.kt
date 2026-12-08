@@ -424,7 +424,7 @@ class AppLauncher(private val context: Context) {
             context.startActivity(launchIntent)
             Log.d(TAG, "launchPackage: startActivity succeeded for $appLabel ($packageName)")
             if (com.zoni.jarvis.assistant.service.ZoniAccessibilityService.isConnected()) {
-                val activePkg = com.zoni.jarvis.assistant.service.ZoniAccessibilityService.getActivePackageName()
+                val activePkg = com.zoni.jarvis.assistant.service.ZoniAccessibilityService.instance?.getActivePackageName().orEmpty()
                 Log.d(TAG, "launchPackage: post-launch activePkg=$activePkg expected=$packageName")
             }
             AppLaunchResult.Success(appLabel, packageName)

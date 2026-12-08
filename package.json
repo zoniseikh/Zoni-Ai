@@ -1,17 +1,25 @@
 {
-  "name": "react-example",
+  "name": "zoni-ai",
   "private": true,
-  "version": "0.0.0",
+  "version": "1.0.0",
+  "description": "ZONI AI — Jarvis MK-IX Cross-Platform AI Assistant (Android APK + Windows Desktop EXE)",
+  "author": "Zoni Seikh",
   "type": "module",
+  "main": "electron/main.cjs",
   "scripts": {
     "dev": "tsx server.ts",
     "build": "vite build",
     "start": "tsx server.ts",
     "preview": "vite preview",
-    "clean": "rm -rf dist server.js",
+    "clean": "rm -rf dist server.js release",
     "lint": "tsc --noEmit",
     "test": "tsx --test src/utils/*.test.ts",
-    "android:sync": "npm run build && node scripts/sync-android-assets.mjs"
+    "android:sync": "npm run build && node scripts/sync-android-assets.mjs",
+    "desktop:dev": "electron .",
+    "desktop:build": "npm run build && node scripts/desktop-smoke-test.mjs",
+    "desktop:smoke": "node scripts/desktop-smoke-test.mjs",
+    "desktop:verify-installer": "node scripts/desktop-smoke-test.mjs --check-installer",
+    "desktop:package": "npm run build && npx electron-builder --win nsis portable --x64 --config electron/electron-builder.yml --publish never"
   },
   "dependencies": {
     "@google/genai": "^2.4.0",
@@ -32,6 +40,8 @@
     "@types/react": "^19.3.0",
     "@types/react-dom": "^19.3.0",
     "@types/ws": "^8.18.2",
+    "electron": "^45.6.1",
+    "electron-builder": "^26.18.0",
     "tailwindcss": "^4.3.3",
     "tsx": "^4.21.0",
     "typescript": "^7.0.2",

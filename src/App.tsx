@@ -138,6 +138,7 @@ import {
   getNativeStrictAnswerMode,
   setNativeStrictAnswerMode,
 } from './utils/androidBridge';
+import { getActivePlatformAdapter, getDesktopBridge } from './utils/platformAdapter';
 import {
   DEFAULT_WAKE_WORD_CONFIG,
   deriveVoiceLifecycleState,
@@ -1575,7 +1576,23 @@ export default function App() {
 
       // 4. Read Visible Screen (Direct BYOK Gemini Vision or Server Fallback)
       if (req.actionType === 'read_visible_screen') {
-        const snap = captureNativeScreenSnapshot();
+        let snap: { imageBase64: string; visibleText: string; blocked?: boolean; error?: string };
+        if (getDesktopBridge()) {
+          const desktopSnap = await getActivePlatformAdapter().captureScreen();
+          if (desktopSnap.blocked || (desktopSnap.error && !desktopSnap.imageBase64)) {
+            return {
+              actionId: req.actionId,
+              actionType: 'read_visible_screen',
+              success: false,
+              verified: true,
+              status: desktopSnap.blocked ? 'blocked' : 'permission_missing',
+              message: desktopSnap.error || 'Desktop screen capture requires explicit user authorization.',
+            };
+          }
+          snap = desktopSnap;
+        } else {
+          snap = captureNativeScreenSnapshot();
+        }
         const visibleText =
           snap.visibleText ||
           (typeof document !== 'undefined' ? document.body?.innerText?.slice(0, 1800) || '' : '');
@@ -1687,6 +1704,19 @@ export default function App() {
             });
           }
           return nativeRes;
+        }
+      }
+
+      // 5b. Windows Desktop Electron shell — delegate via hardened ZoniDesktop IPC adapter
+      if (getDesktopBridge()) {
+        const desktopAdapter = getActivePlatformAdapter();
+        const desktopRes = await desktopAdapter.executeAssistantAction(
+          req.actionType,
+          req.arguments,
+          req.actionId
+        );
+        if (desktopRes) {
+          return desktopRes;
         }
       }
 

@@ -1900,7 +1900,7 @@ class ZoniAccessibilityService : AccessibilityService() {
                     )
                 }
 
-                val liveTarget = nodeMap[row.matchNode.nodeId]
+                val liveTarget = nodeMap[row.nameNode.nodeId]
                 val liveClickable = row.clickableNode?.let { nodeMap[it.nodeId] }
                 val (pressed, _) = performLongPressOnTarget(liveTarget, liveClickable, row.bounds)
                 if (!pressed) {
