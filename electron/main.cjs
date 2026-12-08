@@ -189,11 +189,18 @@ function startEmbeddedStaticServer() {
       }
 
       const ext = path.extname(filePath).toLowerCase();
-      res.writeHead(200, {
-        'Content-Type': MIME_TYPES[ext] || 'application/octet-stream',
-        'X-Content-Type-Options': 'nosniff',
+      fs.readFile(filePath, (readErr, data) => {
+        if (readErr) {
+          res.writeHead(500, { 'Content-Type': 'text/plain; charset=utf-8' });
+          res.end('Failed to read ZONI AI frontend asset.');
+          return;
+        }
+        res.writeHead(200, {
+          'Content-Type': MIME_TYPES[ext] || 'application/octet-stream',
+          'X-Content-Type-Options': 'nosniff',
+        });
+        res.end(data);
       });
-      fs.createReadStream(filePath).pipe(res);
     });
 
     server.on('error', reject);
@@ -507,50 +514,131 @@ async function createMainWindow() {
   });
 
   if (isSmokeMode) {
+    const resultFile = process.env.ZONI_DESKTOP_SMOKE_RESULT_FILE || '';
+    let smokeFinalized = false;
+    const finishSmoke = (ok, payload) => {
+      if (smokeFinalized) return;
+      smokeFinalized = true;
+      clearTimeout(smokeTimeout);
+      const serialized = JSON.stringify({
+        ok,
+        packaged: app.isPackaged,
+        ...payload,
+      });
+      if (resultFile) {
+        try {
+          fs.writeFileSync(resultFile, serialized, 'utf8');
+        } catch {
+          // fallback to stdout/stderr below
+        }
+      }
+      if (ok) {
+        console.log('ZONI_ELECTRON_SMOKE_OK:' + serialized);
+        app.exit(0);
+      } else {
+        console.error('ZONI_ELECTRON_SMOKE_FAIL:' + serialized);
+        app.exit(1);
+      }
+    };
+
     const smokeTimeout = setTimeout(() => {
-      console.error('ZONI_ELECTRON_SMOKE_FAIL: Timed out waiting for renderer and preload verification.');
-      app.exit(1);
-    }, 20000);
+      finishSmoke(false, {
+        error: 'Timed out waiting for renderer, preload bridge, and IPC verification.',
+      });
+    }, 25000);
 
     mainWindow.webContents.on('render-process-gone', (_e, details) => {
-      clearTimeout(smokeTimeout);
-      console.error('ZONI_ELECTRON_SMOKE_FAIL: Renderer crashed:', details && details.reason);
-      app.exit(1);
+      finishSmoke(false, {
+        error: `Renderer crashed: ${(details && details.reason) || 'unknown'}`,
+      });
     });
 
-    await mainWindow.loadURL(targetUrl);
+    mainWindow.webContents.on('did-fail-load', (_e, errorCode, errorDescription, validatedURL) => {
+      finishSmoke(false, {
+        error: `Renderer failed to load ${validatedURL || targetUrl}: ${errorCode} ${errorDescription}`,
+      });
+    });
 
     try {
+      await mainWindow.loadURL(targetUrl);
+
       const smokeResult = await mainWindow.webContents.executeJavaScript(`
         (async () => {
-          const hasBridge = Boolean(window.ZoniDesktop && typeof window.ZoniDesktop.getPlatformInfo === 'function');
-          if (!hasBridge) {
-            return { ok: false, error: 'window.ZoniDesktop preload bridge missing' };
+          const nodeIntegrationDisabled =
+            typeof window.require === 'undefined' &&
+            typeof window.module === 'undefined' &&
+            typeof window.process === 'undefined';
+          const preloadBridgeLoaded = Boolean(
+            window.ZoniDesktop &&
+            window.ZoniDesktop.isElectron === true &&
+            typeof window.ZoniDesktop.getPlatformInfo === 'function' &&
+            typeof window.ZoniDesktop.getPermissions === 'function' &&
+            typeof window.ZoniDesktop.executeAction === 'function'
+          );
+          const contextIsolationVerified = nodeIntegrationDisabled && preloadBridgeLoaded;
+          if (!preloadBridgeLoaded) {
+            return {
+              ok: false,
+              error: 'window.ZoniDesktop preload bridge missing',
+              nodeIntegrationDisabled,
+              contextIsolationVerified,
+              preloadBridgeLoaded,
+            };
           }
           const info = await window.ZoniDesktop.getPlatformInfo();
           const perms = await window.ZoniDesktop.getPermissions();
+          const sysReport = await window.ZoniDesktop.executeAction({
+            actionType: 'system_info',
+            args: {},
+          });
+          const blockedReport = await window.ZoniDesktop.executeAction({
+            actionType: 'launch_app',
+            args: { appName: 'cmd.exe' },
+          });
+          const ipcRoundTripVerified = Boolean(
+            info &&
+            info.electronVersion &&
+            perms &&
+            typeof perms.automationEnabled === 'boolean' &&
+            sysReport &&
+            sysReport.success === true
+          );
+          const securityPolicyEnforcedOverIpc = Boolean(
+            blockedReport &&
+            blockedReport.success === false &&
+            blockedReport.status === 'blocked'
+          );
           return {
-            ok: true,
+            ok: Boolean(
+              document.getElementById('root') &&
+              contextIsolationVerified &&
+              nodeIntegrationDisabled &&
+              preloadBridgeLoaded &&
+              ipcRoundTripVerified &&
+              securityPolicyEnforcedOverIpc
+            ),
             title: document.title,
             rootMounted: Boolean(document.getElementById('root')),
             platform: info && info.platform,
             electronVersion: info && info.electronVersion,
             screenCaptureDefault: Boolean(perms && perms.screenCaptureAuthorized),
+            contextIsolationVerified,
+            nodeIntegrationDisabled,
+            preloadBridgeLoaded,
+            ipcRoundTripVerified,
+            securityPolicyEnforcedOverIpc,
           };
         })()
       `);
-      clearTimeout(smokeTimeout);
       if (!smokeResult || !smokeResult.ok) {
-        console.error('ZONI_ELECTRON_SMOKE_FAIL:', JSON.stringify(smokeResult));
-        app.exit(1);
+        finishSmoke(false, smokeResult || { error: 'Smoke verification returned empty payload' });
         return;
       }
-      console.log('ZONI_ELECTRON_SMOKE_OK:' + JSON.stringify(smokeResult));
-      app.exit(0);
+      finishSmoke(true, smokeResult);
     } catch (err) {
-      clearTimeout(smokeTimeout);
-      console.error('ZONI_ELECTRON_SMOKE_FAIL:', err && err.message ? err.message : String(err));
-      app.exit(1);
+      finishSmoke(false, {
+        error: err && err.message ? err.message : String(err),
+      });
     }
     return;
   }

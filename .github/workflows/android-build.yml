@@ -222,11 +222,31 @@ jobs:
         shell: pwsh
         run: |
           npm ci --include=optional
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Verify TypeScript & Native Windows x64 Package Resolution
         shell: pwsh
         run: |
           node scripts/desktop-smoke-test.mjs --verify-platform-deps
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Install & Verify Official Windows x64 Electron Runtime Binary
+        shell: pwsh
+        env:
+          ELECTRON_INSTALL_PLATFORM: win32
+          ELECTRON_INSTALL_ARCH: x64
+        run: |
+          Remove-Item Env:ELECTRON_SKIP_BINARY_DOWNLOAD -ErrorAction SilentlyContinue
+          npm run desktop:install-runtime
+          if ($LASTEXITCODE -ne 0) {
+            Write-Error "Official Electron binary installation (node node_modules/electron/install.js) failed."
+            exit $LASTEXITCODE
+          }
+          if (-not (Test-Path "node_modules/electron/dist/electron.exe")) {
+            Write-Error "Electron runtime binary missing at node_modules/electron/dist/electron.exe after install-runtime."
+            exit 1
+          }
+          npm run desktop:verify-runtime
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Run All Unit Tests
@@ -257,7 +277,7 @@ jobs:
           npx electron-builder --win nsis portable --x64 --config electron/electron-builder.yml --publish never 2>&1 | Tee-Object -FilePath release/windows/windows-build.log
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-      - name: Validate Windows Installers & Run Desktop Smoke Tests
+      - name: Validate Windows Installers, Packaged ASAR & Run Electron Startup Smoke Tests
         shell: pwsh
         run: |
           node scripts/desktop-smoke-test.mjs --check-installer --launch-smoke

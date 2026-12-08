@@ -15,10 +15,12 @@
     "lint": "tsc --noEmit",
     "test": "tsx --test src/utils/*.test.ts",
     "android:sync": "npm run build && node scripts/sync-android-assets.mjs",
+    "desktop:install-runtime": "node node_modules/electron/install.js",
+    "desktop:verify-runtime": "node scripts/desktop-smoke-test.mjs --verify-electron-runtime",
     "desktop:dev": "electron .",
     "desktop:build": "npm run build && node scripts/desktop-smoke-test.mjs",
     "desktop:smoke": "node scripts/desktop-smoke-test.mjs",
-    "desktop:verify-installer": "node scripts/desktop-smoke-test.mjs --check-installer",
+    "desktop:verify-installer": "node scripts/desktop-smoke-test.mjs --check-installer --launch-smoke",
     "desktop:package": "npm run build && npx electron-builder --win nsis portable --x64 --config electron/electron-builder.yml --publish never"
   },
   "dependencies": {
