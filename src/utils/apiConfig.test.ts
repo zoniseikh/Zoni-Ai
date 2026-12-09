@@ -1,13 +1,17 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  BACKEND_API_TOKEN_SESSION_KEY,
   BYOK_BROWSER_KEY_STORAGE,
   LEGACY_BACKEND_URL_STORAGE,
+  buildBackendAuthHeaders,
   buildServerApiUrl,
   buildServerLiveWsUrl,
   cleanupLegacyBackendStorage,
+  deleteBackendApiToken,
   deleteGeminiApiKey,
   fetchServerStatus,
+  getBackendApiTokenStatus,
   getGeminiApiKeyForRequest,
   getGeminiApiKeyStatus,
   getGeminiConfigError,
@@ -15,6 +19,7 @@ import {
   maskGeminiApiKey,
   sanitizeErrorText,
   sanitizeGeminiSecret,
+  saveBackendApiToken,
   saveGeminiApiKey,
   validateGeminiApiKeyFormat,
 } from './apiConfig';
@@ -29,6 +34,7 @@ function makeMockWindow(opts: {
   initialStorage?: Record<string, string>;
 } = {}): { win: Window; storage: Map<string, string> } {
   const storage = new Map<string, string>(Object.entries(opts.initialStorage || {}));
+  const session = new Map<string, string>();
   const protocol = opts.protocol || 'https:';
   const host = opts.host || 'zoni.example.run.app';
   const origin = opts.origin || `${protocol}//${host}`;
@@ -46,6 +52,15 @@ function makeMockWindow(opts: {
       },
       removeItem: (k: string) => {
         storage.delete(k);
+      },
+    },
+    sessionStorage: {
+      getItem: (k: string) => session.get(k) ?? null,
+      setItem: (k: string, v: string) => {
+        session.set(k, v);
+      },
+      removeItem: (k: string) => {
+        session.delete(k);
       },
     },
     dispatchEvent: () => true,
@@ -201,4 +216,65 @@ test('sanitizeErrorText and sanitizeGeminiSecret redact AIza, AQ., query keys, a
   const explicit = sanitizeGeminiSecret('Secret leaked: customSecretToken999', 'customSecretToken999');
   assert.ok(!explicit.includes('customSecretToken999'));
   assert.ok(explicit.includes('[REDACTED]'));
+
+  const tokenLeak = sanitizeErrorText(
+    'WebSocket wss://zoni.example.com/live?token=my_super_secret_backend_token_999 Authorization: Bearer another_secret_token_888'
+  );
+  assert.ok(!tokenLeak.includes('my_super_secret_backend_token_999'));
+  assert.ok(!tokenLeak.includes('another_secret_token_888'));
+});
+
+test('Unified backend authentication attaches Bearer header, WS token, handles 401, and supports VITE_SERVER_URL / VITE_BACKEND_URL', async () => {
+  const { win } = makeMockWindow({ protocol: 'https:', host: 'zoni.example.run.app' });
+  const backendToken = 'zoni_backend_shared_secret_token_12345';
+
+  // Rejects short or whitespace backend tokens
+  assert.equal(saveBackendApiToken('too-short', win).ok, false);
+  assert.equal(saveBackendApiToken('has spaces inside token 12345', win).ok, false);
+
+  // Saves valid token in sessionStorage and attaches to headers & WS URL
+  const saved = saveBackendApiToken(backendToken, win);
+  assert.equal(saved.ok, true);
+  assert.equal(saved.storageKind, 'browser_session');
+  assert.equal(getBackendApiTokenStatus(win).configured, true);
+  assert.equal(win.sessionStorage.getItem(BACKEND_API_TOKEN_SESSION_KEY), backendToken);
+
+  const headers = buildBackendAuthHeaders({ 'Content-Type': 'application/json' }, win);
+  assert.equal(headers.Authorization, `Bearer ${backendToken}`);
+  assert.equal(headers['Content-Type'], 'application/json');
+
+  const wsUrl = buildServerLiveWsUrl({ mode: 'romantic', lang: 'bn-BD' }, win);
+  assert.ok(wsUrl.includes(`token=${backendToken}`));
+
+  // fetchServerStatus sends Authorization header and reports authRequired on 401
+  let receivedAuthHeader = '';
+  const auth401Fetch = (async (_input: RequestInfo | URL, init?: RequestInit) => {
+    const hdrs = (init?.headers || {}) as Record<string, string>;
+    receivedAuthHeader = hdrs.Authorization || '';
+    return new Response(JSON.stringify({ error: 'Unauthorized', authRequired: true }), {
+      status: 401,
+      headers: { 'Content-Type': 'application/json' },
+    });
+  }) as typeof fetch;
+
+  const snap401 = await fetchServerStatus(auth401Fetch, win, 'en-US');
+  assert.equal(receivedAuthHeader, `Bearer ${backendToken}`);
+  assert.equal(snap401.reachable, true);
+  assert.equal(snap401.authRequired, true);
+  assert.equal(snap401.authProtected, true);
+  assert.equal(snap401.statusText, 'BACKEND AUTH REQUIRED');
+
+  // Supports both VITE_SERVER_URL and legacy alias VITE_BACKEND_URL
+  assert.equal(
+    getServerBaseUrl(win, { VITE_SERVER_URL: 'https://primary.example.run.app/' }),
+    'https://primary.example.run.app'
+  );
+  assert.equal(
+    getServerBaseUrl(win, { VITE_BACKEND_URL: 'https://legacy-alias.example.run.app/' }),
+    'https://legacy-alias.example.run.app'
+  );
+
+  deleteBackendApiToken(win);
+  assert.equal(getBackendApiTokenStatus(win).configured, false);
+  assert.equal(buildBackendAuthHeaders({}, win).Authorization, undefined);
 });

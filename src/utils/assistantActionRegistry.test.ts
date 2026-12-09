@@ -7,8 +7,8 @@ import {
   formatLocalizedActionOutcome,
 } from './assistantActionRegistry.ts';
 
-test('Category A & C & E: Registry declares all 41 allowlisted Android personal assistant tools', () => {
-  assert.equal(ASSISTANT_TOOL_SPECS.length, 41);
+test('Category A & C & E: Registry declares all 44 allowlisted Android personal assistant & IoT tools', () => {
+  assert.equal(ASSISTANT_TOOL_SPECS.length, 44);
   const expectedTools = [
     'list_installed_apps',
     'open_app',
@@ -46,6 +46,9 @@ test('Category A & C & E: Registry declares all 41 allowlisted Android personal 
     'answer_incoming_call',
     'reject_incoming_call',
     'end_active_call',
+    'smart_socket_control',
+    'smart_socket_status',
+    'smart_socket_discover',
   ];
   for (const name of expectedTools) {
     assert.equal(isAllowlistedAssistantTool(name), true, `Expected ${name} to be allowlisted`);

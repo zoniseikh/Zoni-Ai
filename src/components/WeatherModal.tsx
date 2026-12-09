@@ -14,7 +14,7 @@ import {
   Umbrella,
 } from 'lucide-react';
 import { SupportedLanguage } from '../types';
-import { buildApiUrl } from '../utils/apiConfig';
+import { buildApiUrl, buildBackendAuthHeaders } from '../utils/apiConfig';
 import type { LiveWeatherReport } from '../utils/weatherService';
 
 interface WeatherModalProps {
@@ -62,7 +62,9 @@ export const WeatherModal: React.FC<WeatherModalProps> = ({
         }
         qs.set('lang', activeLanguage);
 
-        const resp = await fetch(buildApiUrl(`/api/weather?${qs.toString()}`));
+        const resp = await fetch(buildApiUrl(`/api/weather?${qs.toString()}`), {
+          headers: buildBackendAuthHeaders({ Accept: 'application/json' }),
+        });
         const data = await resp.json();
         if (!resp.ok || !data?.report) {
           setErrorText(data?.error || 'Could not load live weather right now.');

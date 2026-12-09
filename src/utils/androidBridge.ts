@@ -100,6 +100,10 @@ export interface NativeAndroidBridge {
   deleteGeminiApiKey?: () => boolean;
   getGeminiApiKeyStatusJson?: () => string;
   getGeminiApiKeyForRequest?: () => string;
+  saveBackendApiToken?: (token: string) => boolean;
+  deleteBackendApiToken?: () => boolean;
+  getBackendApiTokenStatusJson?: () => string;
+  getBackendApiTokenForRequest?: () => string;
   openOnboardingWizard?: () => boolean;
 
   // Permanent Local Conversation Memory & Encrypted Long-Term Memory (Room v3)
@@ -1037,6 +1041,9 @@ export function syncAssistantSettingsToNative(settings: {
   voiceId?: string;
   voiceMuted?: boolean;
   strictAnswerMode?: boolean;
+  halfDuplexEnabled?: boolean;
+  responseSpeed?: 'fast' | 'balanced' | 'careful';
+  echoSettleMs?: number;
 }): boolean {
   const bridge = getNativeAndroidBridge();
   if (!bridge?.syncAssistantSettingsJson) return false;
@@ -1202,6 +1209,53 @@ export function getNativeGeminiApiKeyForRequest(): string {
   if (!bridge?.getGeminiApiKeyForRequest) return '';
   try {
     return String(bridge.getGeminiApiKeyForRequest() || '').trim();
+  } catch {
+    return '';
+  }
+}
+
+export function getNativeBackendApiTokenStatus(): NativeGeminiApiKeyStatus | null {
+  const bridge = getNativeAndroidBridge();
+  if (!bridge?.getBackendApiTokenStatusJson) return null;
+  try {
+    const parsed = JSON.parse(bridge.getBackendApiTokenStatusJson());
+    if (!parsed || typeof parsed !== 'object') return null;
+    return {
+      configured: Boolean(parsed.configured),
+      maskedPreview: typeof parsed.maskedPreview === 'string' ? parsed.maskedPreview : '',
+      keystoreBacked: parsed.keystoreBacked !== false,
+      storageKind: typeof parsed.storageKind === 'string' ? parsed.storageKind : undefined,
+    };
+  } catch {
+    return null;
+  }
+}
+
+export function saveNativeBackendApiToken(token: string): boolean {
+  const bridge = getNativeAndroidBridge();
+  if (!bridge?.saveBackendApiToken) return false;
+  try {
+    return Boolean(bridge.saveBackendApiToken(token));
+  } catch {
+    return false;
+  }
+}
+
+export function deleteNativeBackendApiToken(): boolean {
+  const bridge = getNativeAndroidBridge();
+  if (!bridge?.deleteBackendApiToken) return false;
+  try {
+    return Boolean(bridge.deleteBackendApiToken());
+  } catch {
+    return false;
+  }
+}
+
+export function getNativeBackendApiTokenForRequest(): string {
+  const bridge = getNativeAndroidBridge();
+  if (!bridge?.getBackendApiTokenForRequest) return '';
+  try {
+    return String(bridge.getBackendApiTokenForRequest() || '').trim();
   } catch {
     return '';
   }

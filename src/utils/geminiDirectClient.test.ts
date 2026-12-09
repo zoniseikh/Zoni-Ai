@@ -79,10 +79,10 @@ test('verifyDirectGeminiApiKey calls official Google models endpoint with x-goog
   assert.ok(!netResult.message.includes(TEST_API_KEY));
 });
 
-test('buildGeminiFunctionDeclarations exposes all 41 ZONI assistant tools cleanly and omits empty parameter objects', () => {
+test('buildGeminiFunctionDeclarations exposes all 44 ZONI assistant tools cleanly and omits empty parameter objects', () => {
   const decls = buildGeminiFunctionDeclarations();
   assert.equal(decls.length, ASSISTANT_TOOL_SPECS.length);
-  assert.equal(decls.length, 41);
+  assert.equal(decls.length, 44);
 
   const batteryTool = decls.find((d) => d.name === 'battery_status');
   assert.ok(batteryTool);
@@ -250,9 +250,21 @@ test('Direct Gemini Live WebSocket helpers build official setup/audio/text/tool 
   assert.equal(setup.setup.realtimeInputConfig.automaticActivityDetection.disabled, false);
   assert.equal(setup.setup.realtimeInputConfig.automaticActivityDetection.startOfSpeechSensitivity, 'START_SENSITIVITY_HIGH');
   assert.equal(setup.setup.realtimeInputConfig.automaticActivityDetection.endOfSpeechSensitivity, 'END_SENSITIVITY_HIGH');
-  assert.equal(setup.setup.realtimeInputConfig.automaticActivityDetection.prefixPaddingMs, 120);
-  assert.equal(setup.setup.realtimeInputConfig.automaticActivityDetection.silenceDurationMs, 320);
-  assert.equal(setup.setup.tools[0].functionDeclarations.length, 41);
+  assert.equal(setup.setup.realtimeInputConfig.automaticActivityDetection.prefixPaddingMs, 100);
+  assert.equal(setup.setup.realtimeInputConfig.automaticActivityDetection.silenceDurationMs, 300);
+  assert.equal(setup.setup.tools[0].functionDeclarations.length, 44);
+
+  // Configurable response speed presets + minimum 200ms floor
+  const setupFastClamped = buildDirectLiveSetupMessage({
+    model: 'gemini-2.5-flash-native-audio-preview-12-2025',
+    systemInstruction: 'You are Zoni AI.',
+    silenceDurationMs: 120,
+    prefixPaddingMs: 100,
+  });
+  assert.equal(
+    setupFastClamped.setup.realtimeInputConfig.automaticActivityDetection.silenceDurationMs,
+    200
+  );
 
   const setupNoVad = buildDirectLiveSetupMessage({
     model: 'gemini-2.5-flash-native-audio-preview-12-2025',

@@ -62,7 +62,10 @@ enum class AllowedActionType(
     WHATSAPP_DELETE_CHAT("whatsapp_delete_chat", listOf("ACCESSIBILITY_SERVICE"), true, 8000L),
     CAPTURE_SCREENSHOT("capture_screenshot", listOf("MEDIA_PROJECTION"), false, 5000L),
     ANALYZE_SCREEN("analyze_screen", listOf("ACCESSIBILITY_SERVICE"), false, 8000L),
-    GET_WEATHER("get_weather", emptyList(), false, 8000L);
+    GET_WEATHER("get_weather", emptyList(), false, 8000L),
+    SMART_SOCKET_CONTROL("smart_socket_control", emptyList(), false, 9000L),
+    SMART_SOCKET_STATUS("smart_socket_status", emptyList(), false, 7000L),
+    SMART_SOCKET_DISCOVER("smart_socket_discover", emptyList(), false, 9000L);
 
     companion object {
         fun fromToolName(name: String?): AllowedActionType? {

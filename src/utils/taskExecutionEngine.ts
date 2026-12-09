@@ -17,6 +17,7 @@
  */
 
 import { detectAssistantIntent } from './mobileAssistant.ts';
+import { parseSmartSocketVoiceCommand } from './smartSocketIoT.ts';
 
 export type AllowedTaskTool =
   | 'open_app'
@@ -52,7 +53,10 @@ export type AllowedTaskTool =
   | 'verify_whatsapp_send'
   | 'answer_incoming_call'
   | 'reject_incoming_call'
-  | 'end_active_call';
+  | 'end_active_call'
+  | 'smart_socket_control'
+  | 'smart_socket_status'
+  | 'smart_socket_discover';
 
 export const ALLOWED_TASK_TOOLS: ReadonlySet<AllowedTaskTool> = new Set([
   'open_app',
@@ -89,6 +93,9 @@ export const ALLOWED_TASK_TOOLS: ReadonlySet<AllowedTaskTool> = new Set([
   'answer_incoming_call',
   'reject_incoming_call',
   'end_active_call',
+  'smart_socket_control',
+  'smart_socket_status',
+  'smart_socket_discover',
 ]);
 
 export interface TaskStep {
@@ -255,6 +262,29 @@ function parseSingleSegmentToStep(rawSegment: string, stepId: string): TaskStep 
   const segment = stripTrailingPunctuation(withoutWake);
   if (!segment) return null;
   const lower = segment.toLowerCase();
+
+  // 0-iot. Smart Light Socket / IoT Control (strictly separated from phone flashlight/torch)
+  const smartSocketCmd = parseSmartSocketVoiceCommand(segment);
+  if (smartSocketCmd) {
+    return {
+      stepId,
+      tool: smartSocketCmd.tool,
+      args: {
+        action: smartSocketCmd.action,
+        target: smartSocketCmd.target,
+        room: smartSocketCmd.room,
+        all_devices: smartSocketCmd.allDevices,
+      },
+      requiredPermissions: [],
+      requiresUserConfirmation: false,
+      honestOutcomeNote:
+        smartSocketCmd.tool === 'smart_socket_control'
+          ? `Sends ${smartSocketCmd.action.toUpperCase()} command to configured smart socket(s) and verifies actual state.`
+          : smartSocketCmd.tool === 'smart_socket_status'
+          ? 'Reads verified live status from configured smart sockets.'
+          : 'Discovers smart socket entities from the configured smart-home provider.',
+    };
+  }
 
   // 0. Cancel Current Task / Pending Draft ("এখন আগের কাজটা বন্ধ করো", "বর্তমান কাজ Cancel করো", "cancel current task")
   if (
@@ -1728,6 +1758,12 @@ export function formatHonestTaskOutcome(tool: AllowedTaskTool, succeeded: boolea
       return detail || 'ইনকামিং কল রিজেক্ট করা হয়েছে।';
     case 'end_active_call':
       return detail || 'চলমান কল বন্ধ করা হয়েছে।';
+    case 'smart_socket_control':
+      return detail || 'স্মার্ট সকেটের অবস্থা আপডেট করে যাচাই করা হয়েছে।';
+    case 'smart_socket_status':
+      return detail || 'স্মার্ট সকেটের বর্তমান অবস্থা যাচাই করা হয়েছে।';
+    case 'smart_socket_discover':
+      return detail || 'স্মার্ট সকেট ডিভাইস স্ক্যান সম্পন্ন হয়েছে।';
     default:
       return detail || 'কাজটি সফলভাবে সম্পন্ন হয়েছে।';
   }

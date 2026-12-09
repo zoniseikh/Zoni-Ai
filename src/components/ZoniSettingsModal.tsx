@@ -4,15 +4,26 @@ import { playProceduralSfx } from '../utils/audio';
 import { PREDEFINED_AFFECTION_OPTIONS } from './GfStatusPanel';
 import { WsConnectionStatus } from '../utils/liveSessionProtocol';
 import {
+  deleteBackendApiToken,
   deleteGeminiApiKey,
+  getBackendApiTokenStatus,
   getGeminiApiKeyForRequest,
   getGeminiApiKeyStatus,
+  saveBackendApiToken,
   saveGeminiApiKey,
   type ServerHealthSnapshot,
 } from '../utils/apiConfig';
 import { verifyDirectGeminiApiKey } from '../utils/geminiDirectClient';
 import type { DeviceActionDiagnosticsState } from '../utils/liveToolRelay';
 import { ASSISTANT_TOOL_SPECS } from '../utils/assistantActionRegistry';
+import {
+  MAX_ECHO_SETTLE_MS,
+  MIN_ECHO_SETTLE_MS,
+  RESPONSE_SPEED_SILENCE_MS,
+  type AssistantSpeechGateDiagnostics,
+  type ResponseSpeedPreset,
+} from '../utils/assistantSpeechGate';
+import type { VoiceLatencySummary } from '../utils/voiceLatency';
 import {
   DEFAULT_WAKE_WORD_CONFIG,
   deriveHandsFreeStatusLabel,
@@ -76,6 +87,10 @@ import {
   type NativeVolumeButtonGestureConfig,
   type NativeVolumeGestureType,
 } from '../utils/androidBridge';
+import {
+  SmartSocketControlPanel,
+  type SmartSocketSummarySnapshot,
+} from './SmartSocketControlPanel';
 
 export type GeminiConnectionSnapshot = ServerHealthSnapshot;
 export type BackendHealthSnapshot = ServerHealthSnapshot;
@@ -101,6 +116,7 @@ interface ZoniSettingsModalProps {
   wakeWordStatus?: WakeWordStatusSnapshot | null;
   savedWakePhrase?: string;
   voiceLifecycleState?: VoiceLifecycleState;
+  lastRecognizedCommand?: string;
   onStartBackgroundWakeWord?: () => void;
   onStopBackgroundWakeWord?: () => void;
   onUpdateWakePhrase?: (phrase: string) => void;
@@ -109,6 +125,14 @@ interface ZoniSettingsModalProps {
   onRequestMicPermission?: () => void;
   onOpenArchiveDrawer?: () => void;
   onToggleStrictAnswerMode?: (enabled: boolean) => void;
+  halfDuplexEnabled?: boolean;
+  responseSpeed?: ResponseSpeedPreset;
+  echoSettleMs?: number;
+  speechGateDiagnostics?: AssistantSpeechGateDiagnostics | null;
+  voiceLatencySummary?: VoiceLatencySummary | null;
+  onToggleHalfDuplex?: (enabled: boolean) => void;
+  onSelectResponseSpeed?: (preset: ResponseSpeedPreset) => void;
+  onChangeEchoSettleMs?: (ms: number) => void;
 }
 
 export const ZoniSettingsModal: React.FC<ZoniSettingsModalProps> = ({
@@ -132,6 +156,7 @@ export const ZoniSettingsModal: React.FC<ZoniSettingsModalProps> = ({
   wakeWordStatus,
   savedWakePhrase,
   voiceLifecycleState = 'IDLE',
+  lastRecognizedCommand = '',
   onStartBackgroundWakeWord,
   onStopBackgroundWakeWord,
   onUpdateWakePhrase,
@@ -140,6 +165,14 @@ export const ZoniSettingsModal: React.FC<ZoniSettingsModalProps> = ({
   onRequestMicPermission,
   onOpenArchiveDrawer,
   onToggleStrictAnswerMode,
+  halfDuplexEnabled = true,
+  responseSpeed = 'balanced',
+  echoSettleMs = 250,
+  speechGateDiagnostics = null,
+  voiceLatencySummary = null,
+  onToggleHalfDuplex,
+  onSelectResponseSpeed,
+  onChangeEchoSettleMs,
 }) => {
   const [isEditingCustom, setIsEditingCustom] = useState(false);
   const [customInput, setCustomInput] = useState(selectedAffectionName || 'Boss');
@@ -153,6 +186,10 @@ export const ZoniSettingsModal: React.FC<ZoniSettingsModalProps> = ({
   const [keyBusy, setKeyBusy] = useState(false);
   const [keyFeedback, setKeyFeedback] = useState<{ ok: boolean; text: string } | null>(null);
   const [keyStatusVersion, setKeyStatusVersion] = useState(0);
+  const [backendTokenDraft, setBackendTokenDraft] = useState('');
+  const [showBackendToken, setShowBackendToken] = useState(false);
+  const [showBackendTokenEditor, setShowBackendTokenEditor] = useState(false);
+  const [backendTokenFeedback, setBackendTokenFeedback] = useState<{ ok: boolean; text: string } | null>(null);
   const [archiveHealth, setArchiveHealth] = useState<PermanentStorageHealth | null>(null);
   const [modulationSavedNotice, setModulationSavedNotice] = useState<string | null>(null);
   const [volumeGestureConfig, setVolumeGestureConfig] =
@@ -160,6 +197,7 @@ export const ZoniSettingsModal: React.FC<ZoniSettingsModalProps> = ({
   const [volumeGestureNotice, setVolumeGestureNotice] = useState<string | null>(null);
   const [speakerStatus, setSpeakerStatus] = useState<NativeSpeakerVerificationStatus | null>(null);
   const [speakerNotice, setSpeakerNotice] = useState<string | null>(null);
+  const [smartSocketSummary, setSmartSocketSummary] = useState<SmartSocketSummarySnapshot | null>(null);
 
   useEffect(() => {
     setCustomInput(selectedAffectionName || 'Boss');
@@ -193,6 +231,10 @@ export const ZoniSettingsModal: React.FC<ZoniSettingsModalProps> = ({
       setShowDraftKey(false);
       setIsEditingKey(false);
       setKeyFeedback(null);
+      setBackendTokenDraft('');
+      setShowBackendToken(false);
+      setShowBackendTokenEditor(false);
+      setBackendTokenFeedback(null);
       return;
     }
     const handleKeyDown = (e: KeyboardEvent) => {
@@ -201,9 +243,11 @@ export const ZoniSettingsModal: React.FC<ZoniSettingsModalProps> = ({
     const handleKeyUpdated = () => setKeyStatusVersion((v) => v + 1);
     window.addEventListener('keydown', handleKeyDown);
     window.addEventListener('zoni:gemini-key-updated', handleKeyUpdated);
+    window.addEventListener('zoni:backend-token-updated', handleKeyUpdated);
     return () => {
       window.removeEventListener('keydown', handleKeyDown);
       window.removeEventListener('zoni:gemini-key-updated', handleKeyUpdated);
+      window.removeEventListener('zoni:backend-token-updated', handleKeyUpdated);
     };
   }, [isOpen, onClose]);
 
@@ -238,6 +282,37 @@ export const ZoniSettingsModal: React.FC<ZoniSettingsModalProps> = ({
 
   void keyStatusVersion;
   const geminiKeyStatus = getGeminiApiKeyStatus();
+  const backendTokenStatus = getBackendApiTokenStatus();
+
+  const handleSaveBackendTokenInline = (e?: React.FormEvent) => {
+    if (e) e.preventDefault();
+    if (vitals.soundFxEnabled) playProceduralSfx('click');
+    const saved = saveBackendApiToken(backendTokenDraft);
+    if (!saved.ok) {
+      setBackendTokenFeedback({ ok: false, text: saved.error || 'Invalid backend API token.' });
+      return;
+    }
+    setBackendTokenDraft('');
+    setShowBackendToken(false);
+    setShowBackendTokenEditor(false);
+    setKeyStatusVersion((v) => v + 1);
+    setBackendTokenFeedback({
+      ok: true,
+      text: `Backend Auth Token saved (${saved.storageKind === 'android_keystore' ? 'Android Keystore' : 'Browser Session'}).`,
+    });
+    onGeminiKeyChanged?.();
+  };
+
+  const handleDeleteBackendTokenInline = () => {
+    if (vitals.soundFxEnabled) playProceduralSfx('click');
+    deleteBackendApiToken();
+    setBackendTokenDraft('');
+    setShowBackendToken(false);
+    setShowBackendTokenEditor(false);
+    setKeyStatusVersion((v) => v + 1);
+    setBackendTokenFeedback({ ok: true, text: 'Saved Backend Auth Token cleared.' });
+    onGeminiKeyChanged?.();
+  };
 
   const handleSaveGeminiKeyInline = async (e?: React.FormEvent) => {
     if (e) e.preventDefault();
@@ -983,6 +1058,50 @@ export const ZoniSettingsModal: React.FC<ZoniSettingsModalProps> = ({
                     : 'STANDBY'}
                 </span>
               </div>
+              <div className="p-2.5 rounded-lg bg-slate-950/70 border border-cyan-500/15 flex items-center justify-between gap-2">
+                <span className="text-slate-400">GEMINI LIVE:</span>
+                <span className={`${wsBadge.cls} font-bold text-right truncate`}>
+                  {wsBadge.label}
+                </span>
+              </div>
+              <div className="p-2.5 rounded-lg bg-slate-950/70 border border-cyan-500/15 flex items-center justify-between gap-2">
+                <span className="text-slate-400">SMART SOCKET:</span>
+                <span
+                  data-testid="bg-panel-smart-socket-status"
+                  className={
+                    smartSocketSummary?.ready
+                      ? 'text-emerald-400 font-bold text-right truncate'
+                      : smartSocketSummary?.configured
+                      ? 'text-amber-300 font-bold text-right truncate'
+                      : 'text-slate-400 font-bold text-right truncate'
+                  }
+                >
+                  {smartSocketSummary?.loaded ? smartSocketSummary.statusLabel : 'CHECKING...'}
+                </span>
+              </div>
+              <div className="p-2.5 rounded-lg bg-slate-950/70 border border-cyan-500/15 flex items-center justify-between gap-2">
+                <span className="text-slate-400 shrink-0">LAST COMMAND:</span>
+                <span
+                  data-testid="bg-panel-last-command"
+                  className="text-cyan-100 font-sans text-right truncate"
+                  title={lastRecognizedCommand || 'None'}
+                >
+                  {lastRecognizedCommand || 'None yet'}
+                </span>
+              </div>
+              <div className="p-2.5 rounded-lg bg-slate-950/70 border border-cyan-500/15 flex items-center justify-between gap-2">
+                <span className="text-slate-400 shrink-0">LAST ACTION:</span>
+                <span
+                  data-testid="bg-panel-last-action"
+                  className="text-emerald-200 font-sans text-right truncate"
+                  title={deviceDiagnostics?.lastActionRequested || 'None'}
+                >
+                  {deviceDiagnostics?.lastActionRequested &&
+                  deviceDiagnostics.lastActionRequested !== 'None'
+                    ? `${deviceDiagnostics.lastActionRequested} (${deviceDiagnostics.lastActionResult || 'done'})`
+                    : 'None yet'}
+                </span>
+              </div>
             </div>
 
             <div className="flex items-center justify-between gap-2 py-1 border-b border-pink-500/10">
@@ -1197,6 +1316,201 @@ export const ZoniSettingsModal: React.FC<ZoniSettingsModalProps> = ({
           </section>
             );
           })()}
+
+          {/* SECTION 4A: REAL-TIME TURN-TAKING & HALF-DUPLEX MICROPHONE */}
+          <section
+            data-testid="half-duplex-turn-taking-section"
+            className="p-4 rounded-xl bg-slate-900/60 border border-cyan-500/30 space-y-4 font-mono text-xs"
+          >
+            <div className="flex items-center justify-between gap-2 pb-1.5 border-b border-cyan-500/20">
+              <div className="flex items-center gap-2 min-w-0">
+                <Radio className="w-4 h-4 text-cyan-400 shrink-0" />
+                <h4 className="font-sci-fi text-[11px] text-cyan-300 tracking-wider uppercase truncate">
+                  4A. Real-Time Turn-Taking &amp; Half-Duplex Microphone
+                </h4>
+              </div>
+              <span className="text-[10px] font-bold px-2 py-0.5 rounded border border-emerald-500/40 bg-emerald-950/60 text-emerald-200 shrink-0">
+                {halfDuplexEnabled ? 'HALF-DUPLEX' : 'FULL-DUPLEX'}
+              </span>
+            </div>
+
+            {/* 1. Half-Duplex Toggle (Default ON) */}
+            <div className="p-3 rounded-lg bg-slate-950/75 border border-cyan-500/20 space-y-2">
+              <div className="flex items-center justify-between gap-3">
+                <div className="min-w-0">
+                  <div className="font-hud text-xs font-bold text-cyan-100">
+                    Half-duplex: microphone off while Zoni speaks
+                  </div>
+                  <p className="font-sans text-[11px] text-slate-400 leading-snug mt-0.5">
+                    Drops 100% of mic audio while Zoni speaks, drains playback, and settles room echo
+                    so Zoni never hears herself. Voice barge-in is disabled in this mode — tap the
+                    HUD STOP button, Android notification STOP SPEECH, or press Ctrl+Space to
+                    interrupt immediately.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  data-testid="toggle-half-duplex-btn"
+                  onClick={() => {
+                    onToggleHalfDuplex?.(!halfDuplexEnabled);
+                    if (vitals.soundFxEnabled) playProceduralSfx('click');
+                  }}
+                  className={`shrink-0 px-3 py-1.5 rounded-lg border text-xs font-hud font-bold cursor-pointer transition-all ${
+                    halfDuplexEnabled
+                      ? 'border-emerald-500/50 bg-emerald-950/60 text-emerald-300'
+                      : 'border-amber-500/50 bg-amber-950/50 text-amber-300'
+                  }`}
+                >
+                  {halfDuplexEnabled ? 'ON (DEFAULT)' : 'OFF'}
+                </button>
+              </div>
+            </div>
+
+            {/* 2. Response Speed (End-of-Speech Silence Duration) */}
+            <div className="p-3 rounded-lg bg-slate-950/75 border border-cyan-500/20 space-y-2.5">
+              <div className="flex items-center justify-between gap-2">
+                <div className="font-hud text-xs font-bold text-cyan-100">
+                  Response speed (End-of-Speech silence)
+                </div>
+                <span className="text-[11px] text-cyan-300 font-bold">
+                  {RESPONSE_SPEED_SILENCE_MS[responseSpeed]} ms
+                </span>
+              </div>
+              <div className="grid grid-cols-3 gap-2">
+                {(
+                  [
+                    { id: 'fast', label: 'Fast', ms: 200, desc: 'Quick replies' },
+                    { id: 'balanced', label: 'Balanced', ms: 300, desc: 'Recommended' },
+                    { id: 'careful', label: 'Careful', ms: 500, desc: 'Longer pauses' },
+                  ] as const
+                ).map((opt) => {
+                  const active = responseSpeed === opt.id;
+                  return (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      data-testid={`response-speed-${opt.id}-btn`}
+                      onClick={() => {
+                        onSelectResponseSpeed?.(opt.id);
+                        if (vitals.soundFxEnabled) playProceduralSfx('click');
+                      }}
+                      className={`p-2 rounded-lg border text-left cursor-pointer transition-all ${
+                        active
+                          ? 'border-cyan-400/70 bg-cyan-950/60 text-cyan-100 shadow-[0_0_12px_rgba(34,211,238,0.2)]'
+                          : 'border-slate-700/80 bg-slate-900/70 text-slate-400 hover:border-cyan-500/40 hover:text-cyan-200'
+                      }`}
+                    >
+                      <div className="font-hud text-xs font-bold">{opt.label}</div>
+                      <div className="text-[10px] text-cyan-300/90">{opt.ms} ms</div>
+                      <div className="font-sans text-[10px] text-slate-400 mt-0.5">{opt.desc}</div>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            {/* 3. Echo Settle Time (150-400ms, Default 250ms) */}
+            <div className="p-3 rounded-lg bg-slate-950/75 border border-cyan-500/20 space-y-2">
+              <div className="flex items-center justify-between gap-2">
+                <label htmlFor="zoni-echo-settle-slider" className="font-hud text-xs font-bold text-cyan-100">
+                  Echo settle time after playback drain
+                </label>
+                <span className="text-[11px] font-bold text-cyan-300">{echoSettleMs} ms</span>
+              </div>
+              <input
+                id="zoni-echo-settle-slider"
+                data-testid="echo-settle-slider"
+                type="range"
+                min={MIN_ECHO_SETTLE_MS}
+                max={MAX_ECHO_SETTLE_MS}
+                step={10}
+                value={echoSettleMs}
+                onChange={(e) => onChangeEchoSettleMs?.(Number(e.target.value))}
+                className="w-full accent-cyan-400 cursor-pointer"
+              />
+              <div className="flex items-center justify-between text-[10px] text-slate-400">
+                <span>{MIN_ECHO_SETTLE_MS} ms (Headset / dry room)</span>
+                <span>250 ms default</span>
+                <span>{MAX_ECHO_SETTLE_MS} ms (Echoey room)</span>
+              </div>
+            </div>
+
+            {/* 4. Honest Measured Speech Gate & Turn-Taking Latency Diagnostics */}
+            <div className="p-3 rounded-lg bg-slate-950/75 border border-cyan-500/20 space-y-2">
+              <div className="flex items-center justify-between gap-2">
+                <span className="font-hud text-[11px] font-bold text-cyan-200 uppercase tracking-wider">
+                  Measured Turn-Taking &amp; Gate Telemetry
+                </span>
+                <span
+                  data-testid="speech-gate-state-label"
+                  className={`text-[10px] font-bold px-2 py-0.5 rounded border ${
+                    speechGateDiagnostics?.state === 'IDLE'
+                      ? 'border-emerald-500/40 bg-emerald-950/60 text-emerald-300'
+                      : 'border-amber-500/40 bg-amber-950/60 text-amber-200'
+                  }`}
+                >
+                  GATE: {speechGateDiagnostics?.state ?? 'IDLE'}
+                </span>
+              </div>
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-[11px]">
+                <div className="p-2 rounded bg-slate-900/70 border border-slate-800">
+                  <div className="text-[10px] text-slate-400">Mic Frames Sent</div>
+                  <div className="text-cyan-200 font-bold">
+                    {speechGateDiagnostics?.sentFrames ?? 0}
+                  </div>
+                </div>
+                <div className="p-2 rounded bg-slate-900/70 border border-slate-800">
+                  <div className="text-[10px] text-slate-400">Dropped (Speaking)</div>
+                  <div className="text-emerald-300 font-bold">
+                    {speechGateDiagnostics?.droppedFramesWhileSpeaking ?? 0}
+                  </div>
+                </div>
+                <div className="p-2 rounded bg-slate-900/70 border border-slate-800">
+                  <div className="text-[10px] text-slate-400">EOS → Audio p50</div>
+                  <div className="text-cyan-200 font-bold">
+                    {(voiceLatencySummary?.eosToFirstAudioSampleCount ?? 0) > 0
+                      ? `${Math.round(voiceLatencySummary!.medianEosToFirstAudioMs)} ms`
+                      : '—'}
+                  </div>
+                </div>
+                <div className="p-2 rounded bg-slate-900/70 border border-slate-800">
+                  <div className="text-[10px] text-slate-400">EOS → Audio p95</div>
+                  <div className="text-pink-200 font-bold">
+                    {(voiceLatencySummary?.eosToFirstAudioSampleCount ?? 0) > 0
+                      ? `${Math.round(voiceLatencySummary!.p95EosToFirstAudioMs)} ms`
+                      : '—'}
+                  </div>
+                </div>
+              </div>
+              {(voiceLatencySummary?.eosToFirstAudioSampleCount ?? 0) > 0 ? (
+                <div className="text-[10px] text-slate-400 flex flex-wrap gap-x-4 gap-y-1 pt-0.5">
+                  <span>
+                    Turns measured: <strong className="text-cyan-200">{voiceLatencySummary!.eosToFirstAudioSampleCount}</strong>
+                  </span>
+                  {voiceLatencySummary!.medianStageDurationsMs.speech_endpoint_detection !== undefined && (
+                    <span>
+                      EOS detect p50: <strong className="text-cyan-200">{Math.round(voiceLatencySummary!.medianStageDurationsMs.speech_endpoint_detection)} ms</strong>
+                    </span>
+                  )}
+                  {voiceLatencySummary!.medianStageDurationsMs.network_to_first_byte !== undefined && (
+                    <span>
+                      Net→1st byte p50: <strong className="text-cyan-200">{Math.round(voiceLatencySummary!.medianStageDurationsMs.network_to_first_byte)} ms</strong>
+                    </span>
+                  )}
+                  {voiceLatencySummary!.medianStageDurationsMs.playback_start !== undefined && (
+                    <span>
+                      Play start p50: <strong className="text-cyan-200">{Math.round(voiceLatencySummary!.medianStageDurationsMs.playback_start)} ms</strong>
+                    </span>
+                  )}
+                </div>
+              ) : (
+                <p className="font-sans text-[11px] text-slate-400">
+                  No live voice turns measured in this session yet. Real p50/p95 timings populate
+                  after your first live voice reply.
+                </p>
+              )}
+            </div>
+          </section>
 
           {/* SECTION 4B: STRICT ANSWER MODE, VOLUME BUTTON BACKGROUND ACTIVATION & VOICE ISOLATION */}
           <section
@@ -1482,6 +1796,12 @@ export const ZoniSettingsModal: React.FC<ZoniSettingsModalProps> = ({
             </div>
           </section>
 
+          {/* SECTION 4B: SMART LIGHT SOCKET / IOT CONTROL */}
+          <SmartSocketControlPanel
+            isOpen={isOpen}
+            onStatusSummaryChange={setSmartSocketSummary}
+          />
+
           {/* SECTION 5: GEMINI API KEY (BYOK) & LIVE CONNECTION */}
           <section
             data-testid="gemini-server-settings-section"
@@ -1697,6 +2017,122 @@ export const ZoniSettingsModal: React.FC<ZoniSettingsModalProps> = ({
                   <span>SETUP WIZARD</span>
                 </button>
               )}
+            </div>
+
+            {/* Optional Shared Backend Auth Token (ZONI_API_TOKEN) — Unified across Web & Android APK */}
+            <div
+              data-testid="settings-backend-auth-section"
+              className="mt-3 pt-3 border-t border-cyan-500/20 space-y-2"
+            >
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-slate-400 shrink-0">BACKEND AUTH (ZONI_API_TOKEN):</span>
+                <span
+                  data-testid="settings-backend-token-status"
+                  className={
+                    backendTokenStatus.configured
+                      ? 'text-emerald-300 font-bold text-right'
+                      : backendHealth?.authRequired
+                      ? 'text-amber-300 font-bold text-right'
+                      : 'text-slate-400 text-right'
+                  }
+                >
+                  {backendTokenStatus.configured
+                    ? `SET (${backendTokenStatus.maskedPreview})`
+                    : backendHealth?.authRequired
+                    ? 'TOKEN REQUIRED BY SERVER'
+                    : backendHealth?.authProtected
+                    ? 'PROTECTED'
+                    : 'OPTIONAL (OPEN / LOCAL)'}
+                </span>
+              </div>
+
+              {backendTokenFeedback && (
+                <div
+                  className={`p-2 rounded-lg border font-sans text-[11px] ${
+                    backendTokenFeedback.ok
+                      ? 'bg-emerald-950/40 border-emerald-500/40 text-emerald-200'
+                      : 'bg-rose-950/40 border-rose-500/40 text-rose-200'
+                  }`}
+                >
+                  {backendTokenFeedback.text}
+                </div>
+              )}
+
+              {(showBackendTokenEditor || backendHealth?.authRequired) && (
+                <form onSubmit={handleSaveBackendTokenInline} className="space-y-2">
+                  <div className="relative flex items-center">
+                    <input
+                      id="settings-backend-api-token-input"
+                      data-testid="settings-backend-token-input"
+                      type={showBackendToken ? 'text' : 'password'}
+                      autoComplete="off"
+                      autoCorrect="off"
+                      autoCapitalize="none"
+                      spellCheck={false}
+                      value={backendTokenDraft}
+                      onChange={(e) => setBackendTokenDraft(e.target.value)}
+                      placeholder="Paste backend ZONI_API_TOKEN (min 16 chars)"
+                      className="w-full pr-9 pl-3 py-2 rounded-lg bg-slate-950 border border-cyan-500/40 text-xs font-mono text-cyan-100 placeholder:text-slate-500 focus:outline-none focus:border-cyan-400"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setShowBackendToken((prev) => !prev)}
+                      aria-label={showBackendToken ? 'Hide backend token' : 'Show backend token'}
+                      className="absolute right-2 p-1 text-slate-400 hover:text-cyan-300 cursor-pointer"
+                    >
+                      {showBackendToken ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
+                    </button>
+                  </div>
+                  <div className="flex flex-wrap gap-2 font-hud">
+                    <button
+                      type="submit"
+                      data-testid="settings-save-backend-token-btn"
+                      className="px-3 py-1.5 rounded-lg bg-cyan-500 hover:bg-cyan-400 text-slate-950 text-xs font-bold flex items-center gap-1.5 cursor-pointer"
+                    >
+                      <Lock className="w-3.5 h-3.5" />
+                      <span>SAVE BACKEND TOKEN</span>
+                    </button>
+                    {showBackendTokenEditor && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setShowBackendTokenEditor(false);
+                          setBackendTokenDraft('');
+                        }}
+                        className="px-3 py-1.5 rounded-lg border border-slate-600 bg-slate-800/60 text-slate-300 text-xs font-bold cursor-pointer"
+                      >
+                        CANCEL
+                      </button>
+                    )}
+                  </div>
+                </form>
+              )}
+
+              <div className="flex flex-wrap items-center justify-between gap-2 font-hud">
+                <span className="text-[10px] font-sans text-slate-400">
+                  Storage: {backendTokenStatus.storageLabel}
+                </span>
+                <div className="flex gap-2">
+                  {!showBackendTokenEditor && !backendHealth?.authRequired && (
+                    <button
+                      type="button"
+                      onClick={() => setShowBackendTokenEditor(true)}
+                      className="px-2.5 py-1 rounded-lg border border-cyan-500/35 bg-cyan-950/40 hover:bg-cyan-900/50 text-cyan-200 text-[11px] font-bold cursor-pointer"
+                    >
+                      {backendTokenStatus.configured ? 'UPDATE TOKEN' : 'SET BACKEND TOKEN'}
+                    </button>
+                  )}
+                  {backendTokenStatus.configured && (
+                    <button
+                      type="button"
+                      onClick={handleDeleteBackendTokenInline}
+                      className="px-2.5 py-1 rounded-lg border border-rose-500/35 bg-rose-950/40 hover:bg-rose-900/50 text-rose-200 text-[11px] font-bold cursor-pointer"
+                    >
+                      CLEAR TOKEN
+                    </button>
+                  )}
+                </div>
+              </div>
             </div>
           </section>
 

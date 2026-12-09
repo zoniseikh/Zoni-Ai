@@ -13,6 +13,8 @@ import android.os.Looper
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
 import android.util.Log
+import com.zoni.jarvis.assistant.audio.AssistantSpeechGate
+import com.zoni.jarvis.assistant.audio.SpeechGateSource
 import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
@@ -27,7 +29,14 @@ import kotlin.math.sin
  * confirmations and stop acknowledgements) with ZERO notifications, ZERO popups,
  * and guaranteed completion callbacks even when the screen is OFF or LOCKED.
  */
-class BackgroundVoiceSpeaker(private val context: Context) {
+class BackgroundVoiceSpeaker(
+    private val context: Context,
+    @Volatile private var speechGate: AssistantSpeechGate? = null
+) {
+
+    fun attachSpeechGate(gate: AssistantSpeechGate?) {
+        speechGate = gate
+    }
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private val audioManager: AudioManager? =
@@ -134,7 +143,10 @@ class BackgroundVoiceSpeaker(private val context: Context) {
         if (isReleased) return
         Thread({
             var track: AudioTrack? = null
+            var gateAcquired = false
             try {
+                speechGate?.onLocalSpeechStarted(SpeechGateSource.CHIME, 140L)
+                gateAcquired = speechGate != null
                 val sampleRate = 24000
                 val noteSamples = (sampleRate * 0.055).toInt() // 55ms per note -> 110ms total
                 val totalSamples = noteSamples * 2
@@ -178,6 +190,9 @@ class BackgroundVoiceSpeaker(private val context: Context) {
             } catch (e: Exception) {
                 Log.d(TAG, "Activation chime skipped: ${e.message}")
             } finally {
+                if (gateAcquired) {
+                    speechGate?.onLocalSpeechFinished("activation_chime_done")
+                }
                 try {
                     track?.stop()
                 } catch (_: Exception) {
@@ -223,12 +238,17 @@ class BackgroundVoiceSpeaker(private val context: Context) {
         preferredLocale: Locale? = Locale("bn", "BD"),
         timeoutMs: Long = DEFAULT_UTTERANCE_TIMEOUT_MS,
         onPlaybackStarted: (() -> Unit)? = null,
+        source: SpeechGateSource = SpeechGateSource.LOCAL_TTS,
         onFinished: (played: Boolean, errorReason: String) -> Unit
     ) {
         val cleanText = text.trim()
         val invoked = AtomicBoolean(false)
+        val gateAcquired = AtomicBoolean(false)
         val safeCallback: (Boolean, String) -> Unit = { played, reason ->
             if (invoked.compareAndSet(false, true)) {
+                if (gateAcquired.compareAndSet(true, false)) {
+                    speechGate?.onLocalSpeechFinished("bg_tts_${if (played) "done" else reason}")
+                }
                 abandonSpeechFocus()
                 onFinished(played, reason)
             }
@@ -237,6 +257,11 @@ class BackgroundVoiceSpeaker(private val context: Context) {
         if (isReleased || cleanText.isEmpty()) {
             safeCallback(false, if (isReleased) "tts_released" else "empty_text")
             return
+        }
+
+        val estimatedDurationMs = (cleanText.length * 70L).coerceIn(800L, timeoutMs)
+        if (speechGate != null && gateAcquired.compareAndSet(false, true)) {
+            speechGate?.onLocalSpeechStarted(source, estimatedDurationMs)
         }
 
         if (!isInitialized) {
@@ -469,7 +494,7 @@ class BackgroundVoiceSpeaker(private val context: Context) {
         fun localizedWakeGreeting(languageCode: String): Pair<String, Locale> {
             val clean = languageCode.trim().lowercase(Locale.US)
             return when {
-                clean.startsWith("bn") -> "হ্যাঁ বলো" to Locale("bn", "BD")
+                clean.startsWith("bn") -> "হ্যাঁ বলো, শুনছি।" to Locale("bn", "BD")
                 clean.startsWith("hi") -> "हाँ, बताइए" to Locale("hi", "IN")
                 else -> "Yes, tell me" to Locale.US
             }

@@ -7,6 +7,7 @@
  */
 
 import { audioDiagnostics } from './audioDiagnostics';
+import type { AssistantSpeechGate } from './assistantSpeechGate';
 
 const COMMON_ABBREVIATIONS = new Set([
   'dr.',
@@ -135,6 +136,7 @@ export interface StreamingTtsQueueCallbacks {
   stopAudioPlayback: () => void;
   onSpeakingStateChange?: (speaking: boolean) => void;
   onFirstAudibleSegment?: (segmentText: string, elapsedMs: number) => void;
+  speechGate?: AssistantSpeechGate;
 }
 
 /**
@@ -155,6 +157,7 @@ export class StreamingTtsQueue {
   private turnStartMs = 0;
   private emittedFirstAudible = false;
   private diagSegmentSeq = 0;
+  private activeSpeechGateHold = false;
 
   constructor(
     private readonly callbacks: StreamingTtsQueueCallbacks,
@@ -231,6 +234,10 @@ export class StreamingTtsQueue {
     }
     this.callbacks.stopAudioPlayback();
     this.callbacks.onSpeakingStateChange?.(false);
+    if (this.activeSpeechGateHold) {
+      this.activeSpeechGateHold = false;
+      this.callbacks.speechGate?.onLocalSpeechFinished('streaming_tts_interrupted');
+    }
     this.draining = false;
   }
 
@@ -262,6 +269,10 @@ export class StreamingTtsQueue {
         if (this.generationId !== expectedGen) break;
         if (!audioBase64) continue;
 
+        if (!this.activeSpeechGateHold) {
+          this.activeSpeechGateHold = true;
+          this.callbacks.speechGate?.onLocalSpeechStarted('local_tts', 1800);
+        }
         this.callbacks.onSpeakingStateChange?.(true);
         if (!this.emittedFirstAudible) {
           this.emittedFirstAudible = true;
@@ -295,6 +306,10 @@ export class StreamingTtsQueue {
       if (this.generationId === expectedGen) {
         this.draining = false;
         this.callbacks.onSpeakingStateChange?.(false);
+        if (this.activeSpeechGateHold) {
+          this.activeSpeechGateHold = false;
+          this.callbacks.speechGate?.onLocalSpeechFinished('streaming_tts_drained');
+        }
       }
     }
   }

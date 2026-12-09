@@ -64,7 +64,7 @@ object BackgroundCommandPolicy {
     fun localizedWakeGreetingText(languageCode: String): String {
         val clean = languageCode.trim().lowercase()
         return when {
-            clean.startsWith("bn") -> "হ্যাঁ বলো"
+            clean.startsWith("bn") -> "হ্যাঁ বলো, শুনছি।"
             clean.startsWith("hi") -> "हाँ, बताइए"
             else -> "Yes, tell me"
         }
@@ -412,6 +412,24 @@ object VoiceCommandActionMapper {
             is VoiceCommand.RejectIncomingCall -> build(AllowedActionType.REJECT_INCOMING_CALL)
             is VoiceCommand.EndActiveCall -> build(AllowedActionType.END_ACTIVE_CALL)
             is VoiceCommand.ToggleFlashlight -> build(AllowedActionType.FLASHLIGHT_CONTROL, mapOf("enable" to cmd.enable.toString()))
+            is VoiceCommand.ControlSmartSocket -> build(
+                AllowedActionType.SMART_SOCKET_CONTROL,
+                buildMap {
+                    put("action", cmd.action)
+                    if (cmd.target.isNotBlank()) put("target", cmd.target)
+                    if (cmd.room.isNotBlank()) put("room", cmd.room)
+                    put("all_devices", cmd.allDevices.toString())
+                }
+            )
+            is VoiceCommand.QuerySmartSocketStatus -> build(
+                AllowedActionType.SMART_SOCKET_STATUS,
+                buildMap {
+                    if (cmd.target.isNotBlank()) put("target", cmd.target)
+                    if (cmd.room.isNotBlank()) put("room", cmd.room)
+                    put("all_devices", cmd.allDevices.toString())
+                }
+            )
+            is VoiceCommand.DiscoverSmartSockets -> build(AllowedActionType.SMART_SOCKET_DISCOVER)
             is VoiceCommand.OpenSettings -> build(AllowedActionType.OPEN_SYSTEM_SETTINGS, mapOf("target" to cmd.label))
             is VoiceCommand.CreateReminder -> build(
                 AllowedActionType.CREATE_REMINDER,

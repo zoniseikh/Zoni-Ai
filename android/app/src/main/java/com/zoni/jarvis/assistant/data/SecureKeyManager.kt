@@ -114,6 +114,41 @@ class SecureKeyManager(context: Context) {
         return maskApiKey(key)
     }
 
+    /**
+     * Stores the optional shared backend API token (`ZONI_API_TOKEN`) encrypted in Android Keystore
+     * so Android WebView and native clients authenticate to a protected Zoni backend identically
+     * to the web frontend (`Authorization: Bearer <token>` and `/live?token=<token>`).
+     */
+    fun saveBackendApiToken(token: String): Boolean {
+        val validation = validateBackendApiTokenFormat(token)
+        if (!validation.valid) return false
+        securePrefs.edit()
+            .putString(KEY_BACKEND_API_TOKEN, validation.normalizedKey)
+            .apply()
+        return true
+    }
+
+    fun getBackendApiToken(): String? {
+        val saved = securePrefs.getString(KEY_BACKEND_API_TOKEN, null)?.trim()
+        return if (saved.isNullOrBlank()) null else saved
+    }
+
+    fun deleteBackendApiToken(): Boolean {
+        securePrefs.edit()
+            .remove(KEY_BACKEND_API_TOKEN)
+            .apply()
+        return true
+    }
+
+    fun hasBackendApiToken(): Boolean {
+        return !getBackendApiToken().isNullOrBlank()
+    }
+
+    fun getMaskedBackendApiTokenPreview(): String? {
+        val token = getBackendApiToken() ?: return null
+        return maskApiKey(token)
+    }
+
     fun setOnboardingCompleted(completed: Boolean) {
         securePrefs.edit().putBoolean(KEY_ONBOARDING_COMPLETED, completed).apply()
     }
@@ -200,6 +235,7 @@ class SecureKeyManager(context: Context) {
         private const val LEGACY_KEY_GEMINI_API = "zoni_encrypted_gemini_api_key"
         private const val KEY_RESUMPTION_HANDLE = "zoni_live_resumption_handle"
         private const val KEY_GEMINI_API_KEY = "gemini_api_key_encrypted"
+        private const val KEY_BACKEND_API_TOKEN = "zoni_backend_api_token_encrypted"
         private const val KEY_ONBOARDING_COMPLETED = "zoni_onboarding_completed"
         private const val KEY_MEMORY_AES_256 = "zoni_local_memory_aes_256_key"
         private const val ENC_PREFIX = "enc:v1:"
@@ -211,6 +247,7 @@ class SecureKeyManager(context: Context) {
         private val INLINE_GOOGLE_KEY_REGEX = Regex("AIza[0-9A-Za-z_\\-]{12,}")
         private val INLINE_AQ_KEY_REGEX = Regex("AQ\\.[0-9A-Za-z._\\-]{12,}")
         private val QUERY_KEY_REGEX = Regex("([?&]key=)[^&\\s\"']+", RegexOption.IGNORE_CASE)
+        private val QUERY_TOKEN_REGEX = Regex("([?&]token=)[^&\\s\"']+", RegexOption.IGNORE_CASE)
 
         private fun normalizePastedKey(rawKey: String?): String {
             var clean = rawKey.orEmpty()
@@ -276,6 +313,31 @@ class SecureKeyManager(context: Context) {
             return ApiKeyValidationResult(valid = true, normalizedKey = trimmed)
         }
 
+        fun validateBackendApiTokenFormat(rawToken: String?): ApiKeyValidationResult {
+            val trimmed = rawToken.orEmpty()
+                .replace(INVISIBLE_CLIPBOARD_CHARS, "")
+                .trim()
+            if (trimmed.isBlank()) {
+                return ApiKeyValidationResult(
+                    valid = false,
+                    error = "Please enter the ZONI_API_TOKEN configured on your backend server."
+                )
+            }
+            if (trimmed.any { it.isWhitespace() }) {
+                return ApiKeyValidationResult(
+                    valid = false,
+                    error = "Backend API token cannot contain spaces or line breaks."
+                )
+            }
+            if (trimmed.length < 16 || trimmed.length > 512) {
+                return ApiKeyValidationResult(
+                    valid = false,
+                    error = "Backend API token must be at least 16 characters long."
+                )
+            }
+            return ApiKeyValidationResult(valid = true, normalizedKey = trimmed)
+        }
+
         fun maskApiKey(rawKey: String?): String {
             val clean = normalizePastedKey(rawKey)
             if (clean.isEmpty()) return ""
@@ -294,6 +356,7 @@ class SecureKeyManager(context: Context) {
             safe = INLINE_GOOGLE_KEY_REGEX.replace(safe, "[REDACTED_API_KEY]")
             safe = INLINE_AQ_KEY_REGEX.replace(safe, "[REDACTED_API_KEY]")
             safe = QUERY_KEY_REGEX.replace(safe, "$1[REDACTED_API_KEY]")
+            safe = QUERY_TOKEN_REGEX.replace(safe, "$1[REDACTED_TOKEN]")
             return safe
         }
     }

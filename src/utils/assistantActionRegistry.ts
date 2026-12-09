@@ -53,7 +53,10 @@ export type AssistantToolName =
   | 'whatsapp_delete_chat'
   | 'capture_screenshot'
   | 'analyze_screen'
-  | 'get_weather';
+  | 'get_weather'
+  | 'smart_socket_control'
+  | 'smart_socket_status'
+  | 'smart_socket_discover';
 
 export interface AssistantToolParamSpec {
   type: 'STRING' | 'BOOLEAN' | 'INTEGER';
@@ -866,6 +869,73 @@ export const ASSISTANT_TOOL_SPECS: readonly AssistantToolSpec[] = [
       required: [],
     },
   },
+  {
+    name: 'smart_socket_control',
+    description:
+      'Control external Wi-Fi/LAN/Hub Smart Light Sockets or Smart Plugs (e.g., room light, bedroom socket, kitchen light, all lights) ON or OFF. Strictly separate from phone flashlight_control. Never fabricate success; always verify real device state.',
+    requiredPermissions: [],
+    requiresConfirmation: false,
+    timeoutMs: 9000,
+    parameters: {
+      properties: {
+        action: {
+          type: 'STRING',
+          description: 'Desired smart socket power state: "on" or "off".',
+          enum: ['on', 'off'],
+        },
+        target: {
+          type: 'STRING',
+          description: 'Optional socket name, entity ID, or "all" for all configured sockets.',
+        },
+        room: {
+          type: 'STRING',
+          description: 'Optional room name (e.g., my_room, bedroom, kitchen, living_room, study_room).',
+        },
+        all_devices: {
+          type: 'BOOLEAN',
+          description: 'Set true to control all configured smart sockets/lights.',
+        },
+      },
+      required: ['action'],
+    },
+  },
+  {
+    name: 'smart_socket_status',
+    description:
+      'Query the real live ON/OFF/unreachable status of configured Smart Light Sockets or Smart Plugs.',
+    requiredPermissions: [],
+    requiresConfirmation: false,
+    timeoutMs: 7000,
+    parameters: {
+      properties: {
+        target: {
+          type: 'STRING',
+          description: 'Optional socket name or "all".',
+        },
+        room: {
+          type: 'STRING',
+          description: 'Optional room filter.',
+        },
+        all_devices: {
+          type: 'BOOLEAN',
+          description: 'Set true to check all configured sockets.',
+        },
+      },
+      required: [],
+    },
+  },
+  {
+    name: 'smart_socket_discover',
+    description:
+      'Discover real smart light/switch/socket entities from the user-configured Smart Home provider (Home Assistant, Sonoff LAN, etc.). Never invents mock devices.',
+    requiredPermissions: [],
+    requiresConfirmation: false,
+    timeoutMs: 9000,
+    parameters: {
+      properties: {},
+      required: [],
+    },
+  },
 ] as const;
 
 export const ASSISTANT_TOOL_MAP: ReadonlyMap<AssistantToolName, AssistantToolSpec> = new Map(
@@ -1314,6 +1384,20 @@ export function formatLocalizedActionOutcome(
       return `ठीक है ${name}, कार्रवाई रद्द कर दी गई है — कोई मैसेज या कॉल नहीं किया गया।`;
     }
     return `Cancelled, ${name}. Nothing was sent or dialed.`;
+  }
+
+  if (report.status === 'not_configured') {
+    if (lang === 'bn-BD') {
+      return `${name}, স্মার্ট সকেট এখনো কনফিগার করা হয়নি: ${report.message}`;
+    }
+    if (lang === 'hi-IN') {
+      return `${name}, स्मार्ट सॉकेट अभी कॉन्फ़िगर नहीं है: ${report.message}`;
+    }
+    return `${name}, Smart Socket is not configured yet: ${report.message}`;
+  }
+
+  if (report.status === 'executed_verified' && String(report.actionType).startsWith('smart_socket_')) {
+    return report.message;
   }
 
   if (!report.success) {

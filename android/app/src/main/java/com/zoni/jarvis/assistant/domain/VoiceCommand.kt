@@ -26,6 +26,18 @@ sealed class VoiceCommand {
     data class RejectIncomingCall(val rawText: String) : VoiceCommand()
     data class EndActiveCall(val rawText: String) : VoiceCommand()
     data class ToggleFlashlight(val enable: Boolean) : VoiceCommand()
+    data class ControlSmartSocket(
+        val action: String,
+        val target: String = "",
+        val room: String = "",
+        val allDevices: Boolean = false
+    ) : VoiceCommand()
+    data class QuerySmartSocketStatus(
+        val target: String = "",
+        val room: String = "",
+        val allDevices: Boolean = true
+    ) : VoiceCommand()
+    data object DiscoverSmartSockets : VoiceCommand()
     data class OpenSettings(val settingsAction: String, val label: String) : VoiceCommand()
     data class CreateReminder(val note: String, val timeLabel: String = "") : VoiceCommand()
     data class ListUpcomingTasks(val rawText: String) : VoiceCommand()

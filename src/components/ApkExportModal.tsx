@@ -49,7 +49,7 @@ import {
   loadAutoReplyConfig,
   saveAutoReplyConfig,
 } from '../utils/autoReplyRules';
-import { buildServerApiUrl, sanitizeErrorText } from '../utils/apiConfig';
+import { buildBackendAuthHeaders, buildServerApiUrl, sanitizeErrorText } from '../utils/apiConfig';
 import { playProceduralSfx } from '../utils/audio';
 
 interface ApkExportModalProps {
@@ -159,7 +159,7 @@ adb install -r app/build/outputs/apk/debug/app-debug.apk`;
         (typeof document !== 'undefined' ? document.body?.innerText?.slice(0, 2000) || '' : '');
       const res = await fetch(buildServerApiUrl('/api/screen/analyze'), {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: buildBackendAuthHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify({
           imageBase64: snap.imageBase64,
           visibleText,
@@ -208,7 +208,7 @@ adb install -r app/build/outputs/apk/debug/app-debug.apk`;
     try {
       const res = await fetch(buildServerApiUrl('/api/notifications/smart-reply'), {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: buildBackendAuthHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify({
           sender: item.title,
           message: item.text,

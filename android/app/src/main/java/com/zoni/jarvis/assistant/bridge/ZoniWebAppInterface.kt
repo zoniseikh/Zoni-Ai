@@ -214,7 +214,10 @@ class ZoniWebAppInterface(
                 modeId = obj.optString("modeId", "").takeIf { it.isNotBlank() },
                 voiceId = obj.optString("voiceId", "").takeIf { it.isNotBlank() },
                 voiceMuted = if (obj.has("voiceMuted")) obj.optBoolean("voiceMuted", false) else null,
-                strictAnswerMode = if (obj.has("strictAnswerMode")) obj.optBoolean("strictAnswerMode", true) else null
+                strictAnswerMode = if (obj.has("strictAnswerMode")) obj.optBoolean("strictAnswerMode", true) else null,
+                halfDuplexEnabled = if (obj.has("halfDuplexEnabled")) obj.optBoolean("halfDuplexEnabled", true) else null,
+                responseSpeed = obj.optString("responseSpeed", "").takeIf { it.isNotBlank() },
+                echoSettleMs = if (obj.has("echoSettleMs")) obj.optInt("echoSettleMs", 250) else null
             )
             true
         } catch (_: Exception) {
@@ -630,6 +633,32 @@ class ZoniWebAppInterface(
 
     @JavascriptInterface
     fun getGeminiApiKeyForRequest(): String = keyManager.getApiKey().orEmpty()
+
+    @JavascriptInterface
+    fun saveBackendApiToken(token: String): Boolean = keyManager.saveBackendApiToken(token)
+
+    @JavascriptInterface
+    fun deleteBackendApiToken(): Boolean = keyManager.deleteBackendApiToken()
+
+    @JavascriptInterface
+    fun getBackendApiTokenStatusJson(): String {
+        val configured = keyManager.hasBackendApiToken()
+        val masked = keyManager.getMaskedBackendApiTokenPreview()
+        val keystoreBacked = keyManager.isUsingAndroidKeystore()
+        return JSONObject()
+            .put("configured", configured)
+            .put("maskedPreview", masked ?: JSONObject.NULL)
+            .put(
+                "storageKind",
+                if (keystoreBacked) "android_keystore" else "android_private_prefs"
+            )
+            .put("keystoreBacked", keystoreBacked)
+            .put("isNativeAndroid", true)
+            .toString()
+    }
+
+    @JavascriptInterface
+    fun getBackendApiTokenForRequest(): String = keyManager.getBackendApiToken().orEmpty()
 
     @JavascriptInterface
     fun setFloatingOrbEnabled(enable: Boolean): Boolean {

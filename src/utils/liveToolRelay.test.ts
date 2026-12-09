@@ -10,9 +10,9 @@ import {
   type GeminiFunctionResponseItem,
 } from './liveToolRelay.ts';
 
-test('Category D: Gemini Live & HTTP expose all 41 validated assistant tools including YouTube click, WhatsApp smart contact/send/delete, Screenshot, Weather, and Call Control tools', () => {
+test('Category D: Gemini Live & HTTP expose all 44 validated assistant tools including YouTube click, WhatsApp smart contact/send/delete, Screenshot, Weather, Call Control, and Smart Socket IoT tools', () => {
   const names = getExposedAssistantToolNames();
-  assert.equal(names.length, 41);
+  assert.equal(names.length, 44);
   assert.ok(names.includes('open_app'));
   assert.ok(names.includes('prepare_whatsapp_message'));
   assert.ok(names.includes('prepare_app_chat_message'));
@@ -30,6 +30,9 @@ test('Category D: Gemini Live & HTTP expose all 41 validated assistant tools inc
   assert.ok(names.includes('answer_incoming_call'));
   assert.ok(names.includes('reject_incoming_call'));
   assert.ok(names.includes('end_active_call'));
+  assert.ok(names.includes('smart_socket_control'));
+  assert.ok(names.includes('smart_socket_status'));
+  assert.ok(names.includes('smart_socket_discover'));
 });
 
 test('Category D: LiveToolRelayManager relays native_tool_call -> native_tool_result -> sendToolResponse without fabricating success', () => {

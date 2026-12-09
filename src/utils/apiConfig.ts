@@ -19,10 +19,14 @@
  */
 
 import {
+  deleteNativeBackendApiToken,
   deleteNativeGeminiApiKey,
   getNativeAndroidBridge,
+  getNativeBackendApiTokenForRequest,
+  getNativeBackendApiTokenStatus,
   getNativeGeminiApiKeyForRequest,
   getNativeGeminiApiKeyStatus,
+  saveNativeBackendApiToken,
   saveNativeGeminiApiKey,
 } from './androidBridge';
 
@@ -30,6 +34,7 @@ export const BYOK_BROWSER_KEY_STORAGE = 'zoni_byok_browser_gemini_api_key';
 export const LEGACY_BROWSER_KEY_STORAGE = BYOK_BROWSER_KEY_STORAGE;
 export const LEGACY_USER_KEY_STORAGE = 'zoni_user_gemini_key';
 export const LEGACY_BACKEND_URL_STORAGE = 'zoni_backend_url';
+export const BACKEND_API_TOKEN_SESSION_KEY = 'zoni_backend_api_token_session';
 
 export interface ServerHealthSnapshot {
   checked: boolean;
@@ -46,6 +51,8 @@ export interface ServerHealthSnapshot {
   liveSupported?: boolean;
   toolsCount?: number;
   serverTimeIST?: string;
+  authProtected?: boolean;
+  authRequired?: boolean;
 }
 
 export interface LiveWsUrlParams {
@@ -55,6 +62,7 @@ export interface LiveWsUrlParams {
   lang?: string;
   handle?: string;
   strictAnswer?: boolean;
+  silenceMs?: number;
 }
 
 export interface GeminiApiKeyValidationResult {
@@ -74,6 +82,20 @@ export interface SaveGeminiApiKeyResult {
   ok: boolean;
   maskedPreview?: string;
   storageKind?: GeminiApiKeyStatus['storageKind'];
+  error?: string;
+}
+
+export interface BackendApiTokenStatus {
+  configured: boolean;
+  maskedPreview: string;
+  storageKind: 'android_keystore' | 'browser_session' | 'none';
+  storageLabel: string;
+}
+
+export interface SaveBackendApiTokenResult {
+  ok: boolean;
+  maskedPreview?: string;
+  storageKind?: BackendApiTokenStatus['storageKind'];
   error?: string;
 }
 
@@ -381,17 +403,235 @@ export function getGeminiConfigError(
 }
 
 /**
- * Resolves the base HTTP origin for the Zoni AI server (used in hosted web preview).
+ * Validates the syntax of an optional backend API token (`ZONI_API_TOKEN`) entered by the user
+ * to authenticate against a protected Zoni AI backend (`/api/*` and `/live`).
  */
-export function getServerBaseUrl(
+export function validateBackendApiTokenFormat(
+  rawToken: string | null | undefined
+): GeminiApiKeyValidationResult {
+  const cleaned = String(rawToken ?? '')
+    .replace(INVISIBLE_CLIPBOARD_CHARS, '')
+    .trim();
+  if (!cleaned) {
+    return {
+      valid: false,
+      normalizedKey: '',
+      error: 'Enter the ZONI_API_TOKEN configured on your backend server.',
+    };
+  }
+  if (/\s/.test(cleaned)) {
+    return {
+      valid: false,
+      normalizedKey: '',
+      error: 'Backend API token cannot contain spaces or line breaks.',
+    };
+  }
+  if (cleaned.length < 16 || cleaned.length > 512) {
+    return {
+      valid: false,
+      normalizedKey: '',
+      error: 'Backend API token must be at least 16 characters long.',
+    };
+  }
+  return {
+    valid: true,
+    normalizedKey: cleaned,
+  };
+}
+
+/**
+ * Returns the status of the optional backend API token (`ZONI_API_TOKEN`).
+ * On native Android APK it is stored encrypted in Android Keystore; on Web it is kept
+ * strictly in `sessionStorage` so server auth secrets are never baked into client bundles.
+ */
+export function getBackendApiTokenStatus(
+  win: Window | undefined = typeof window !== 'undefined' ? window : undefined
+): BackendApiTokenStatus {
+  const nativeStatus = getNativeBackendApiTokenStatus();
+  if (nativeStatus?.configured) {
+    return {
+      configured: true,
+      maskedPreview: nativeStatus.maskedPreview || '••••••••••••',
+      storageKind: 'android_keystore',
+      storageLabel: nativeStatus.keystoreBacked
+        ? 'Android Keystore (Encrypted)'
+        : 'Android Local Secure Storage',
+    };
+  }
+
+  if (win) {
+    try {
+      const saved = String(win.sessionStorage?.getItem(BACKEND_API_TOKEN_SESSION_KEY) || '').trim();
+      if (saved) {
+        return {
+          configured: true,
+          maskedPreview: maskGeminiApiKey(saved),
+          storageKind: 'browser_session',
+          storageLabel: 'Browser Session Storage',
+        };
+      }
+    } catch {
+      // ignore storage restrictions
+    }
+  }
+
+  return {
+    configured: false,
+    maskedPreview: '',
+    storageKind: 'none',
+    storageLabel: nativeStatus ? 'Android Keystore (Not Set)' : 'Not Set (Open/Local Backend)',
+  };
+}
+
+/**
+ * Retrieves the optional backend API token strictly for attaching `Authorization: Bearer <token>`
+ * to `/api/*` requests and `?token=` to `/live` WebSocket handshakes. Never log or display it.
+ */
+export function getBackendApiTokenForRequest(
   win: Window | undefined = typeof window !== 'undefined' ? window : undefined
 ): string {
-  const envUrl =
-    typeof import.meta !== 'undefined' && (import.meta as any).env?.VITE_SERVER_URL
-      ? String((import.meta as any).env.VITE_SERVER_URL).trim()
-      : '';
-  if (envUrl && /^https?:\/\//i.test(envUrl)) {
-    return envUrl.replace(/\/+$/, '');
+  const nativeToken = getNativeBackendApiTokenForRequest();
+  if (nativeToken) return nativeToken;
+
+  if (!win) return '';
+  try {
+    return String(win.sessionStorage?.getItem(BACKEND_API_TOKEN_SESSION_KEY) || '').trim();
+  } catch {
+    return '';
+  }
+}
+
+/**
+ * Validates and saves the optional backend API token (`ZONI_API_TOKEN`) for both Web and Android APK.
+ */
+export function saveBackendApiToken(
+  rawToken: string,
+  win: Window | undefined = typeof window !== 'undefined' ? window : undefined
+): SaveBackendApiTokenResult {
+  const validation = validateBackendApiTokenFormat(rawToken);
+  if (!validation.valid) {
+    return {
+      ok: false,
+      error: validation.error || 'Invalid backend API token.',
+    };
+  }
+
+  const normalized = validation.normalizedKey;
+  let storageKind: BackendApiTokenStatus['storageKind'] = 'browser_session';
+
+  if (getNativeAndroidBridge()?.saveBackendApiToken) {
+    const savedNative = saveNativeBackendApiToken(normalized);
+    if (!savedNative) {
+      return {
+        ok: false,
+        error: 'Could not save backend API token in Android Keystore.',
+      };
+    }
+    storageKind = 'android_keystore';
+    try {
+      win?.sessionStorage?.removeItem(BACKEND_API_TOKEN_SESSION_KEY);
+    } catch {
+      // ignore
+    }
+  } else if (win) {
+    try {
+      win.sessionStorage?.setItem(BACKEND_API_TOKEN_SESSION_KEY, normalized);
+      storageKind = 'browser_session';
+    } catch {
+      return {
+        ok: false,
+        error: 'Unable to save backend API token in browser session storage.',
+      };
+    }
+  }
+
+  try {
+    win?.dispatchEvent?.(
+      new CustomEvent('zoni:backend-token-updated', { detail: { configured: true } })
+    );
+  } catch {
+    // ignore in non-DOM test environments
+  }
+
+  return {
+    ok: true,
+    maskedPreview: maskGeminiApiKey(normalized),
+    storageKind,
+  };
+}
+
+/**
+ * Deletes the saved backend API token from Android Keystore and browser session storage.
+ */
+export function deleteBackendApiToken(
+  win: Window | undefined = typeof window !== 'undefined' ? window : undefined
+): void {
+  if (getNativeAndroidBridge()?.deleteBackendApiToken) {
+    deleteNativeBackendApiToken();
+  }
+  if (win) {
+    try {
+      win.sessionStorage?.removeItem(BACKEND_API_TOKEN_SESSION_KEY);
+    } catch {
+      // ignore
+    }
+  }
+  try {
+    win?.dispatchEvent?.(
+      new CustomEvent('zoni:backend-token-updated', { detail: { configured: false } })
+    );
+  } catch {
+    // ignore
+  }
+}
+
+/**
+ * Builds HTTP headers for Zoni backend `/api/*` requests, automatically attaching
+ * `Authorization: Bearer <token>` when a backend API token is configured.
+ * Both the Web frontend and Android APK WebView call this single helper.
+ */
+export function buildBackendAuthHeaders(
+  extraHeaders: Record<string, string> = {},
+  win: Window | undefined = typeof window !== 'undefined' ? window : undefined
+): Record<string, string> {
+  const headers: Record<string, string> = { ...extraHeaders };
+  const token = getBackendApiTokenForRequest(win);
+  if (token) {
+    headers.Authorization = `Bearer ${token}`;
+  }
+  return headers;
+}
+
+/**
+ * Reads an explicitly configured remote server URL from Vite build environment
+ * (`VITE_SERVER_URL` primary, `VITE_BACKEND_URL` backward-compatible alias).
+ */
+export function getConfiguredServerEnvUrl(
+  envOverride?: Record<string, string | undefined>
+): string {
+  const envObj =
+    envOverride ??
+    (typeof import.meta !== 'undefined' && (import.meta as any).env
+      ? ((import.meta as any).env as Record<string, string | undefined>)
+      : undefined);
+  const raw = String(envObj?.VITE_SERVER_URL || envObj?.VITE_BACKEND_URL || '').trim();
+  if (raw && /^https?:\/\//i.test(raw)) {
+    return raw.replace(/\/+$/, '');
+  }
+  return '';
+}
+
+/**
+ * Resolves the base HTTP origin for the Zoni AI server (used in hosted web preview
+ * or when an Android/web build explicitly configures `VITE_SERVER_URL` / `VITE_BACKEND_URL`).
+ */
+export function getServerBaseUrl(
+  win: Window | undefined = typeof window !== 'undefined' ? window : undefined,
+  envOverride?: Record<string, string | undefined>
+): string {
+  const envUrl = getConfiguredServerEnvUrl(envOverride);
+  if (envUrl) {
+    return envUrl;
   }
   if (win?.location?.origin && /^https?:\/\//i.test(win.location.origin)) {
     return win.location.origin.replace(/\/+$/, '');
@@ -444,6 +684,14 @@ export function buildServerLiveWsUrl(
   if (typeof params.strictAnswer === 'boolean') {
     query.set('strictAnswer', String(params.strictAnswer));
   }
+  if (typeof params.silenceMs === 'number' && Number.isFinite(params.silenceMs)) {
+    query.set('silenceMs', String(Math.max(200, Math.min(1200, Math.round(params.silenceMs)))));
+  }
+
+  const backendToken = getBackendApiTokenForRequest(win);
+  if (backendToken) {
+    query.set('token', backendToken);
+  }
 
   const qs = query.toString();
   return `${wsBase}/live${qs ? `?${qs}` : ''}`;
@@ -465,6 +713,8 @@ export function sanitizeErrorText(input: unknown): string {
   text = text.replace(/AIza[0-9A-Za-z_\-]{12,}/g, '[REDACTED]');
   text = text.replace(/AQ\.[0-9A-Za-z._\-]{12,}/g, '[REDACTED]');
   text = text.replace(/([?&]key=)[^&\s"'`]+/gi, '$1[REDACTED]');
+  text = text.replace(/([?&]token=)[^&\s"'`]+/gi, '$1[REDACTED]');
+  text = text.replace(/(Bearer\s+)[A-Za-z0-9._\-~+=]{8,}/gi, '$1[REDACTED]');
   return text.trim();
 }
 
@@ -491,12 +741,15 @@ export async function fetchServerStatus(
   win: Window | undefined = typeof window !== 'undefined' ? window : undefined,
   lang: string = 'bn-BD'
 ): Promise<ServerHealthSnapshot> {
-  // On native Android APK WebViewAssetLoader (`appassets.androidplatform.net`), there is no local Express server.
+  // On native Android APK WebViewAssetLoader (`appassets.androidplatform.net`), there is no local
+  // Express server unless an explicit remote backend URL (`VITE_SERVER_URL` / `VITE_BACKEND_URL`) was configured.
   const host = win?.location?.host || '';
+  const explicitRemoteServer = getConfiguredServerEnvUrl();
   const isAndroidAssetOrigin =
-    isNativeAndroidApkRuntime() ||
-    host.includes('appassets.androidplatform.net') ||
-    win?.location?.protocol === 'file:';
+    !explicitRemoteServer &&
+    (isNativeAndroidApkRuntime() ||
+      host.includes('appassets.androidplatform.net') ||
+      win?.location?.protocol === 'file:');
 
   if (isAndroidAssetOrigin) {
     return {
@@ -514,7 +767,7 @@ export async function fetchServerStatus(
   try {
     const res = await fetchImpl(buildServerApiUrl('/api/status', win), {
       method: 'GET',
-      headers: { Accept: 'application/json' },
+      headers: buildBackendAuthHeaders({ Accept: 'application/json' }, win),
     });
 
     const contentType = (res.headers?.get('content-type') || '').toLowerCase();
@@ -533,6 +786,21 @@ export async function fetchServerStatus(
         statusText: 'API KEY REQUIRED',
         configurationError: getGeminiConfigError(win, lang),
         storageLabel: getGeminiApiKeyStatus(win).storageLabel,
+      };
+    }
+
+    if (res.status === 401) {
+      return {
+        checked: true,
+        reachable: true,
+        geminiConfigured: false,
+        authProtected: true,
+        authRequired: true,
+        connectionMode: 'unconfigured',
+        isStandaloneClient: false,
+        statusText: 'BACKEND AUTH REQUIRED',
+        configurationError:
+          'This Zoni backend requires ZONI_API_TOKEN. Enter the matching Backend Auth Token in Settings (Section 5), or use your own Gemini API key directly.',
       };
     }
 
@@ -564,10 +832,15 @@ export async function fetchServerStatus(
     }
 
     const configured = Boolean(data?.geminiConfigured);
+    const authProtected = Boolean(
+      data?.envValidation?.apiAuthEnabled ?? data?.envValidation?.authProtected
+    );
     return {
       checked: true,
       reachable: true,
       geminiConfigured: configured,
+      authProtected,
+      authRequired: false,
       connectionMode: configured ? 'server_managed' : 'unconfigured',
       isStandaloneClient: false,
       statusText: configured ? 'SERVER AI READY' : 'API KEY REQUIRED',

@@ -26,12 +26,25 @@ import {
   SpeechHighPassFilter,
   pcm16ToBase64,
   playProceduralSfx,
+  registerProceduralSfxSpeechGate,
   getAudioContext,
   resampleFloat32Pcm,
   stopAllBrowserSpeech,
 } from './utils/audio';
+import {
+  AssistantSpeechGate,
+  AudioStreamEndGuard,
+  DEFAULT_ECHO_SETTLE_MS,
+  DEFAULT_PREFIX_PADDING_MS,
+  clampEchoSettleMs,
+  estimatePcm16Base64DurationMs,
+  getSilenceDurationForResponseSpeed,
+  normalizeResponseSpeedPreset,
+  type AssistantSpeechGateDiagnostics,
+  type ResponseSpeedPreset,
+} from './utils/assistantSpeechGate';
 import { audioDiagnostics } from './utils/audioDiagnostics';
-import { VoiceLatencyTracker } from './utils/voiceLatency';
+import { VoiceLatencyTracker, type VoiceLatencySummary } from './utils/voiceLatency';
 import {
   detectAssistantIntent,
   detectLanguageSwitchCommand,
@@ -54,6 +67,7 @@ import {
   requestMicrophoneAccess,
 } from './utils/permissionManager';
 import {
+  buildBackendAuthHeaders,
   buildServerApiUrl,
   buildServerLiveWsUrl,
   cleanupLegacyBackendStorage,
@@ -92,6 +106,7 @@ import {
   requiresExplicitConsequentialAuthorization,
   routeVoiceCommandLocalFirst,
 } from './utils/localCommandRouter';
+import { parseSmartSocketVoiceCommand } from './utils/smartSocketIoT';
 import {
   clearAllLocalConversationHistory,
   clearAllLocalLongTermMemory,
@@ -366,6 +381,27 @@ function mapTaskStepToAssistantTool(
       return { name: 'reject_incoming_call', args: {} };
     case 'end_active_call':
       return { name: 'end_active_call', args: {} };
+    case 'smart_socket_control':
+      return {
+        name: 'smart_socket_control',
+        args: {
+          action: String(step.args.action || 'on'),
+          ...(step.args.target ? { target: String(step.args.target) } : {}),
+          ...(step.args.room ? { room: String(step.args.room) } : {}),
+          ...(step.args.all !== undefined ? { all: Boolean(step.args.all) } : {}),
+        },
+      };
+    case 'smart_socket_status':
+      return {
+        name: 'smart_socket_status',
+        args: {
+          ...(step.args.target ? { target: String(step.args.target) } : {}),
+          ...(step.args.room ? { room: String(step.args.room) } : {}),
+          ...(step.args.all !== undefined ? { all: Boolean(step.args.all) } : {}),
+        },
+      };
+    case 'smart_socket_discover':
+      return { name: 'smart_socket_discover', args: {} };
     default:
       return null;
   }
@@ -390,6 +426,7 @@ export default function App() {
     () => getNativeIncomingCallStatus()
   );
   const [callControlNotice, setCallControlNotice] = useState<string | null>(null);
+  const [lastRecognizedCommand, setLastRecognizedCommand] = useState<string>('');
   const [isDisconnectingLive, setIsDisconnectingLive] = useState(false);
   const liveStartInFlightRef = useRef(false);
   const handleSendMessageRef = useRef<((text: string) => void) | null>(null);
@@ -475,6 +512,43 @@ export default function App() {
     }
     setNativeStrictAnswerMode(enabled);
   }, []);
+
+  // Part C: Half-duplex microphone & real-time turn-taking preferences (half-duplex ON by default)
+  const [halfDuplexEnabled, setHalfDuplexEnabled] = useState<boolean>(() => {
+    if (typeof window !== 'undefined') {
+      const saved = localStorage.getItem('zoni_half_duplex_enabled');
+      if (saved !== null) return saved !== 'false';
+    }
+    return true;
+  });
+  const halfDuplexEnabledRef = useRef<boolean>(halfDuplexEnabled);
+  useEffect(() => {
+    halfDuplexEnabledRef.current = halfDuplexEnabled;
+  }, [halfDuplexEnabled]);
+
+  const [responseSpeed, setResponseSpeed] = useState<ResponseSpeedPreset>(() => {
+    if (typeof window !== 'undefined') {
+      const saved = localStorage.getItem('zoni_response_speed');
+      if (saved) return normalizeResponseSpeedPreset(saved);
+    }
+    return 'balanced';
+  });
+  const responseSpeedRef = useRef<ResponseSpeedPreset>(responseSpeed);
+  useEffect(() => {
+    responseSpeedRef.current = responseSpeed;
+  }, [responseSpeed]);
+
+  const [echoSettleMs, setEchoSettleMs] = useState<number>(() => {
+    if (typeof window !== 'undefined') {
+      const saved = Number(localStorage.getItem('zoni_echo_settle_ms'));
+      if (Number.isFinite(saved) && saved > 0) return clampEchoSettleMs(saved);
+    }
+    return DEFAULT_ECHO_SETTLE_MS;
+  });
+  const echoSettleMsRef = useRef<number>(echoSettleMs);
+  useEffect(() => {
+    echoSettleMsRef.current = echoSettleMs;
+  }, [echoSettleMs]);
 
   const [pendingActionDraft, setPendingActionDraft] = useState<PendingActionDraftState | null>(null);
   const pendingActionDraftRef = useRef<PendingActionDraftState | null>(null);
@@ -789,10 +863,66 @@ export default function App() {
   const scriptProcessorRef = useRef<ScriptProcessorNode | null>(null);
   const fastEosDetectorRef = useRef<FastEndOfSpeechDetector>(new FastEndOfSpeechDetector());
   const nearFieldGateRef = useRef<NearFieldSpeechGate>(
-    new NearFieldSpeechGate({ allowBargeIn: true })
+    new NearFieldSpeechGate({
+      allowBargeIn: !halfDuplexEnabled,
+      silenceEndMs: getSilenceDurationForResponseSpeed(responseSpeed),
+      echoTailHoldoverMs: echoSettleMs,
+    })
   );
   const speechHighPassRef = useRef<SpeechHighPassFilter>(new SpeechHighPassFilter());
   const voiceLatencyTrackerRef = useRef<VoiceLatencyTracker>(new VoiceLatencyTracker());
+  const audioStreamEndGuardRef = useRef<AudioStreamEndGuard>(new AudioStreamEndGuard());
+  const speechGateRef = useRef<AssistantSpeechGate | null>(null);
+  if (!speechGateRef.current) {
+    speechGateRef.current = new AssistantSpeechGate(
+      {
+        halfDuplexEnabled,
+        responseSpeed,
+        settleDurationMs: echoSettleMs,
+      },
+      {
+        onMicPausedForSpeech: () => {
+          // If the user had pending speech audio sent before Zoni began speaking,
+          // send audioStreamEnd once in order so Gemini finalizes the user turn cleanly.
+          if (
+            audioStreamEndGuardRef.current.tryConsumeAudioStreamEnd() &&
+            wsRef.current?.readyState === WebSocket.OPEN
+          ) {
+            try {
+              if (liveTransportModeRef.current === 'byok_direct') {
+                wsRef.current.send(JSON.stringify(buildDirectLiveAudioStreamEndMessage()));
+              } else {
+                wsRef.current.send(JSON.stringify({ type: 'audio_stream_end' }));
+              }
+            } catch {
+              // ignore transport errors while pausing mic
+            }
+          }
+        },
+        onStateChange: (_prev, next) => {
+          isAssistantSpeakingRef.current = next !== 'IDLE';
+          if (next === 'SPEAKING') {
+            fastEosDetectorRef.current.reset();
+            nearFieldGateRef.current.reset();
+          }
+        },
+        onMicReopened: () => {
+          isAssistantSpeakingRef.current = false;
+          fastEosDetectorRef.current.reset();
+          nearFieldGateRef.current.reset();
+          if (!isUnmountedRef.current) {
+            setAssistantState(isLiveActiveRef.current ? 'listening' : 'idle');
+          }
+        },
+      }
+    );
+  }
+  const [speechGateDiagnostics, setSpeechGateDiagnostics] = useState<AssistantSpeechGateDiagnostics>(
+    () => speechGateRef.current!.getDiagnostics()
+  );
+  const [voiceLatencySummary, setVoiceLatencySummary] = useState<VoiceLatencySummary>(() =>
+    voiceLatencyTrackerRef.current.getSummary()
+  );
   const lastHandledWakeEventRef = useRef<{ detectedAtMs: number; handledAtMs: number }>({
     detectedAtMs: 0,
     handledAtMs: 0,
@@ -949,6 +1079,7 @@ export default function App() {
           voiceLatencyTrackerRef.current.recordStageDurationMs('first_audible_tts', elapsedMs);
           voiceLatencyTrackerRef.current.markStageEnd('voice_response');
         },
+        speechGate: speechGateRef.current || undefined,
       });
     }
     return streamingTtsQueueRef.current;
@@ -1004,6 +1135,16 @@ export default function App() {
     if (liveAudioPlayerRef.current) {
       liveAudioPlayerRef.current.stopAll(reason);
     }
+    if (
+      reason === 'user_interrupt_button' ||
+      reason === 'keyboard_interrupt' ||
+      reason === 'ws_interrupted' ||
+      reason === 'voice_muted' ||
+      reason === 'user_barge_in'
+    ) {
+      speechGateRef.current?.onPhysicalInterrupt(reason);
+      audioStreamEndGuardRef.current.resetTurn();
+    }
     const prevSpeaking = isAssistantSpeakingRef.current;
     isAssistantSpeakingRef.current = false;
     if (prevSpeaking) {
@@ -1014,6 +1155,75 @@ export default function App() {
         activeSourceCount: liveAudioPlayerRef.current?.getActiveSourceCount() ?? 0,
         queuedAheadMs: liveAudioPlayerRef.current?.getQueuedAheadMs() ?? 0,
       });
+    }
+  }, []);
+
+  // Register AssistantSpeechGate for procedural SFX gating + keep settle/watchdog timers advancing
+  useEffect(() => {
+    const gate = speechGateRef.current;
+    if (!gate) return;
+    registerProceduralSfxSpeechGate(gate);
+    return () => {
+      registerProceduralSfxSpeechGate(null);
+    };
+  }, []);
+
+  useEffect(() => {
+    const gate = speechGateRef.current;
+    if (!gate) return;
+    gate.updateConfig({
+      halfDuplexEnabled,
+      responseSpeed,
+      settleDurationMs: echoSettleMs,
+    });
+    nearFieldGateRef.current.setAllowBargeIn(!halfDuplexEnabled);
+    nearFieldGateRef.current.setSilenceDurationMs(getSilenceDurationForResponseSpeed(responseSpeed));
+    nearFieldGateRef.current.setEchoTailHoldoverMs(echoSettleMs);
+    setSpeechGateDiagnostics(gate.getDiagnostics());
+  }, [halfDuplexEnabled, responseSpeed, echoSettleMs]);
+
+  useEffect(() => {
+    const intervalId = setInterval(() => {
+      const gate = speechGateRef.current;
+      if (!gate) return;
+      gate.evaluateTimers();
+      if (isSettingsModalOpen || isLiveActiveRef.current) {
+        setSpeechGateDiagnostics(gate.getDiagnostics());
+        setVoiceLatencySummary(voiceLatencyTrackerRef.current.getSummary());
+      }
+    }, 100);
+    return () => clearInterval(intervalId);
+  }, [isSettingsModalOpen]);
+
+  const handleToggleHalfDuplex = useCallback((enabled: boolean) => {
+    setHalfDuplexEnabled(enabled);
+    halfDuplexEnabledRef.current = enabled;
+    try {
+      localStorage.setItem('zoni_half_duplex_enabled', String(enabled));
+    } catch {
+      // ignore
+    }
+  }, []);
+
+  const handleSelectResponseSpeed = useCallback((preset: ResponseSpeedPreset) => {
+    const normalized = normalizeResponseSpeedPreset(preset);
+    setResponseSpeed(normalized);
+    responseSpeedRef.current = normalized;
+    try {
+      localStorage.setItem('zoni_response_speed', normalized);
+    } catch {
+      // ignore
+    }
+  }, []);
+
+  const handleChangeEchoSettleMs = useCallback((ms: number) => {
+    const clamped = clampEchoSettleMs(ms);
+    setEchoSettleMs(clamped);
+    echoSettleMsRef.current = clamped;
+    try {
+      localStorage.setItem('zoni_echo_settle_ms', String(clamped));
+    } catch {
+      // ignore
     }
   }, []);
 
@@ -1252,6 +1462,8 @@ export default function App() {
       }
       inputAudioCtxRef.current = null;
     }
+    speechGateRef.current?.onSocketDisconnected();
+    audioStreamEndGuardRef.current.resetTurn();
     setIsLiveActive(false);
     isLiveActiveRef.current = false;
     resumeNativeWakeWordAfterVoice();
@@ -1597,7 +1809,7 @@ export default function App() {
           } else if (serverManagedAvailableRef.current) {
             const res = await fetch(buildServerApiUrl('/api/screen/analyze'), {
               method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
+              headers: buildBackendAuthHeaders({ 'Content-Type': 'application/json' }),
               body: JSON.stringify({
                 imageBase64: snap.imageBase64,
                 visibleText,
@@ -1710,6 +1922,145 @@ export default function App() {
                 ? 'Flashlight turned on.'
                 : 'Flashlight turned off.',
           };
+        }
+        case 'smart_socket_control': {
+          const action = String(req.arguments.action || 'on').toLowerCase() === 'off' ? 'off' : 'on';
+          const target = String(req.arguments.target || '').trim();
+          const room = String(req.arguments.room || '').trim();
+          const allDevices = Boolean(req.arguments.all ?? req.arguments.all_devices);
+          try {
+            const resp = await fetch(buildServerApiUrl('/api/iot/control'), {
+              method: 'POST',
+              headers: buildBackendAuthHeaders({ 'Content-Type': 'application/json' }),
+              body: JSON.stringify({
+                action,
+                target,
+                room,
+                allDevices,
+                lang,
+                affectionName: selectedAffectionNameRef.current || 'Boss',
+              }),
+            });
+            const data = await resp.json().catch(() => ({}));
+            const outcome = data?.result;
+            const spoken =
+              typeof data?.spokenReply === 'string' && data.spokenReply.trim()
+                ? data.spokenReply.trim()
+                : typeof outcome?.message === 'string' && outcome.message.trim()
+                ? outcome.message.trim()
+                : lang === 'bn-BD'
+                ? 'স্মার্ট লাইট সকেট কনফিগার করা নেই। Settings-এ গিয়ে স্মার্ট হোম হাব যুক্ত করুন।'
+                : 'Smart light socket is not configured. Open Settings to connect a real smart-home hub.';
+            return {
+              actionId: req.actionId,
+              actionType: 'smart_socket_control',
+              target: target || room || (allDevices ? 'all' : ''),
+              success: Boolean(outcome?.success && outcome?.verified),
+              verified: Boolean(outcome?.verified),
+              status: String(outcome?.status || (resp.ok ? 'completed' : 'failed')),
+              message: spoken,
+              data: typeof data === 'object' && data ? data : undefined,
+            };
+          } catch {
+            return {
+              actionId: req.actionId,
+              actionType: 'smart_socket_control',
+              target: target || room,
+              success: false,
+              verified: false,
+              status: 'unreachable',
+              message:
+                lang === 'bn-BD'
+                  ? 'স্মার্ট সকেট সার্ভারে সংযোগ করা যায়নি। নেটওয়ার্ক ও সেটআপ পরীক্ষা করুন।'
+                  : 'Could not reach the Smart Socket service. Check your network and Smart Socket setup.',
+            };
+          }
+        }
+        case 'smart_socket_status': {
+          const target = String(req.arguments.target || '').trim();
+          const room = String(req.arguments.room || '').trim();
+          const allDevices = Boolean(req.arguments.all ?? req.arguments.all_devices) || (!target && !room);
+          try {
+            const params = new URLSearchParams();
+            if (target) params.set('target', target);
+            if (room) params.set('room', room);
+            if (allDevices) params.set('allDevices', 'true');
+            params.set('lang', lang);
+            params.set('affectionName', selectedAffectionNameRef.current || 'Boss');
+            const resp = await fetch(buildServerApiUrl(`/api/iot/status?${params.toString()}`), {
+              method: 'GET',
+              headers: buildBackendAuthHeaders({ Accept: 'application/json' }),
+            });
+            const data = await resp.json().catch(() => ({}));
+            const outcome = data?.result;
+            const spoken =
+              typeof data?.spokenReply === 'string' && data.spokenReply.trim()
+                ? data.spokenReply.trim()
+                : typeof outcome?.message === 'string' && outcome.message.trim()
+                ? outcome.message.trim()
+                : lang === 'bn-BD'
+                ? 'স্মার্ট সকেট স্ট্যাটাস পাওয়া যায়নি।'
+                : 'Could not retrieve Smart Socket status.';
+            return {
+              actionId: req.actionId,
+              actionType: 'smart_socket_status',
+              target: target || room || 'all',
+              success: Boolean(outcome?.success),
+              verified: Boolean(outcome?.verified),
+              status: String(outcome?.status || (resp.ok ? 'status_checked' : 'failed')),
+              message: spoken,
+              data: typeof data === 'object' && data ? data : undefined,
+            };
+          } catch {
+            return {
+              actionId: req.actionId,
+              actionType: 'smart_socket_status',
+              success: false,
+              verified: false,
+              status: 'unreachable',
+              message:
+                lang === 'bn-BD'
+                  ? 'স্মার্ট সকেট স্ট্যাটাস চেক করা যায়নি।'
+                  : 'Could not check Smart Socket status.',
+            };
+          }
+        }
+        case 'smart_socket_discover': {
+          try {
+            const resp = await fetch(buildServerApiUrl('/api/iot/discover'), {
+              method: 'POST',
+              headers: buildBackendAuthHeaders({ 'Content-Type': 'application/json' }),
+              body: JSON.stringify({ lang }),
+            });
+            const data = await resp.json().catch(() => ({}));
+            const outcome = data?.result;
+            return {
+              actionId: req.actionId,
+              actionType: 'smart_socket_discover',
+              success: Boolean(outcome?.success),
+              verified: Boolean(outcome?.verified),
+              status: String(outcome?.status || (resp.ok ? 'discovered' : 'failed')),
+              message:
+                typeof outcome?.message === 'string' && outcome.message.trim()
+                  ? outcome.message.trim()
+                  : lang === 'bn-BD'
+                  ? 'স্মার্ট সকেট খোঁজা সম্ভব হয়নি। Settings-এ গিয়ে হাব কনফিগার করুন।'
+                  : 'Smart Socket discovery requires a configured smart-home hub in Settings.',
+              data: typeof data === 'object' && data ? data : undefined,
+            };
+          } catch {
+            return {
+              actionId: req.actionId,
+              actionType: 'smart_socket_discover',
+              success: false,
+              verified: false,
+              status: 'unreachable',
+              message:
+                lang === 'bn-BD'
+                  ? 'স্মার্ট সকেট ডিসকভারি সার্ভারে সংযোগ করা যায়নি।'
+                  : 'Could not reach the Smart Socket discovery service.',
+            };
+          }
         }
         case 'read_notifications': {
           const list = getRecentNativeNotifications();
@@ -2043,7 +2394,9 @@ export default function App() {
             const params = new URLSearchParams();
             if (cityArg) params.set('city', cityArg);
             params.set('lang', lang);
-            const res = await fetch(buildServerApiUrl(`/api/weather?${params.toString()}`));
+            const res = await fetch(buildServerApiUrl(`/api/weather?${params.toString()}`), {
+              headers: buildBackendAuthHeaders({ Accept: 'application/json' }),
+            });
             const data = await res.json().catch(() => null);
             if (res.ok && data?.report) {
               const report = data.report as LiveWeatherReport;
@@ -2316,7 +2669,7 @@ export default function App() {
         } else if (serverManagedAvailableRef.current) {
           const res = await fetch(buildServerApiUrl('/api/chat'), {
             method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
+            headers: buildBackendAuthHeaders({ 'Content-Type': 'application/json' }),
             body: JSON.stringify({
               message: cleanText,
               history: historySnapshot,
@@ -2412,7 +2765,7 @@ export default function App() {
               } else {
                 const fbRes = await fetch(buildServerApiUrl('/api/chat/tool-result'), {
                   method: 'POST',
-                  headers: { 'Content-Type': 'application/json' },
+                  headers: buildBackendAuthHeaders({ 'Content-Type': 'application/json' }),
                   body: JSON.stringify({
                     originalMessage: cleanText,
                     toolResults,
@@ -2632,6 +2985,7 @@ export default function App() {
               lang: activeLanguageRef.current,
               handle: resumptionHandleRef.current,
               strictAnswer: strictAnswerModeRef.current,
+              silenceMs: getSilenceDurationForResponseSpeed(responseSpeedRef.current),
             });
 
       const directModelUsed =
@@ -2735,6 +3089,9 @@ export default function App() {
             clearTimeout(voiceTranscriptDebounceRef.current);
           }
           const utteranceSnapshot = currentSpeechTranscriptRef.current;
+          if (utteranceSnapshot.trim()) {
+            setLastRecognizedCommand(utteranceSnapshot.trim().slice(0, 120));
+          }
 
           if (isLiveActiveRef.current && isStopCommandModePhrase(utteranceSnapshot)) {
             currentSpeechTranscriptRef.current = '';
@@ -2808,47 +3165,66 @@ export default function App() {
               voiceLatencyTrackerRef.current.markStageStart('local_action_dispatch');
               voiceLatencyTrackerRef.current.markStageStart(primaryStage);
               voiceLatencyTrackerRef.current.markStageStart('action_execution');
+              // If a local action takes longer than ~1.5s, speak a short immediate acknowledgment
+              // through the same half-duplex speech gate so the user is never left in silence.
+              let slowAckSpoken = false;
+              const slowAckTimer = setTimeout(() => {
+                if (isUnmountedRef.current || slowAckSpoken) return;
+                slowAckSpoken = true;
+                const workingAck =
+                  activeLanguageRef.current === 'bn-BD'
+                    ? 'একটু অপেক্ষা করুন, কাজটা করছি।'
+                    : activeLanguageRef.current === 'hi-IN'
+                    ? 'एक सेकंड, अभी कर रही हूँ।'
+                    : 'On it, just a moment.';
+                speakShortLocalConfirmation(workingAck);
+              }, 1500);
               const outcomes: string[] = [];
               let shortVoiceAck = '';
-              for (const step of plan.steps) {
-                const mapped = mapTaskStepToAssistantTool(step, cleanSpoken);
-                if (!mapped) continue;
-                if (
-                  !recentActionDeduplicatorRef.current.shouldExecute(mapped.name, mapped.args)
-                ) {
-                  continue;
-                }
-                const report = await executeValidatedAssistantTool(mapped.name, mapped.args);
-                recordActionDiagnostic('deterministic_native', mapped.name, mapped.args, report);
-                outcomes.push(
-                  formatLocalizedActionOutcome(
-                    report,
-                    activeLanguageRef.current,
-                    selectedAffectionNameRef.current
-                  )
-                );
-                if (!shortVoiceAck) {
-                  const targetLabel = String(
-                    mapped.args.app_name ||
-                      mapped.args.contact_name ||
-                      mapped.args.recipient ||
-                      mapped.args.target ||
-                      mapped.args.element_text ||
-                      ''
+              try {
+                for (const step of plan.steps) {
+                  const mapped = mapTaskStepToAssistantTool(step, cleanSpoken);
+                  if (!mapped) continue;
+                  if (
+                    !recentActionDeduplicatorRef.current.shouldExecute(mapped.name, mapped.args)
+                  ) {
+                    continue;
+                  }
+                  const report = await executeValidatedAssistantTool(mapped.name, mapped.args);
+                  recordActionDiagnostic('deterministic_native', mapped.name, mapped.args, report);
+                  outcomes.push(
+                    formatLocalizedActionOutcome(
+                      report,
+                      activeLanguageRef.current,
+                      selectedAffectionNameRef.current
+                    )
                   );
-                  shortVoiceAck = formatImmediateLocalFeedback(
-                    mapped.name,
-                    targetLabel,
-                    Boolean(report.success),
-                    activeLanguageRef.current
-                  );
+                  if (!shortVoiceAck) {
+                    const targetLabel = String(
+                      mapped.args.app_name ||
+                        mapped.args.contact_name ||
+                        mapped.args.recipient ||
+                        mapped.args.target ||
+                        mapped.args.element_text ||
+                        ''
+                    );
+                    shortVoiceAck = formatImmediateLocalFeedback(
+                      mapped.name,
+                      targetLabel,
+                      Boolean(report.success),
+                      activeLanguageRef.current
+                    );
+                  }
                 }
+              } finally {
+                clearTimeout(slowAckTimer);
               }
               voiceLatencyTrackerRef.current.markStageEnd('action_execution');
               voiceLatencyTrackerRef.current.markStageEnd(primaryStage);
               voiceLatencyTrackerRef.current.markStageEnd('local_action_dispatch');
               if (outcomes.length > 0) {
                 voiceLatencyTrackerRef.current.finishTurn(true);
+                setVoiceLatencySummary(voiceLatencyTrackerRef.current.getSummary());
                 const combined = outcomes.join(' ');
                 setLatestTranscript(combined);
                 setMessages((prev) => [
@@ -2868,7 +3244,7 @@ export default function App() {
             })();
           }, isFinal ? 15 : 140);
 
-          if (isFlashlightOnCommand(String(text))) {
+          if (!parseSmartSocketVoiceCommand(String(text)) && isFlashlightOnCommand(String(text))) {
             if (
               recentActionDeduplicatorRef.current.shouldExecute('flashlight_control', {
                 enable: true,
@@ -2881,7 +3257,7 @@ export default function App() {
                   : 'Flashlight turned on.'
               );
             }
-          } else if (isFlashlightOffCommand(String(text))) {
+          } else if (!parseSmartSocketVoiceCommand(String(text)) && isFlashlightOffCommand(String(text))) {
             if (
               recentActionDeduplicatorRef.current.shouldExecute('flashlight_control', {
                 enable: false,
@@ -2900,9 +3276,10 @@ export default function App() {
         const handleAudioChunkEvent = (audioB64: string, receivedTs?: number) => {
           clearTurnTimeout();
           audioDiagnostics.recordAudioChunkReceived(receivedTs ?? Date.now());
-          if (!receivedAudioInTurnRef.current) {
-            voiceLatencyTrackerRef.current.markStageEnd('first_audible_tts');
-            voiceLatencyTrackerRef.current.markStageEnd('voice_response');
+          const isFirstChunkInTurn = !receivedAudioInTurnRef.current;
+          if (isFirstChunkInTurn) {
+            voiceLatencyTrackerRef.current.markStageEnd('network_to_first_byte');
+            voiceLatencyTrackerRef.current.markStageStart('playback_start');
           }
           receivedAudioInTurnRef.current = true;
           const prevSpeaking = isAssistantSpeakingRef.current;
@@ -2928,17 +3305,32 @@ export default function App() {
           if (pendingChatFallbackRef.current) {
             pendingChatFallbackRef.current.answered = true;
           }
+          let chunkDurationMs = estimatePcm16Base64DurationMs(audioB64, 24000);
           if (
             !voiceMutedRef.current &&
             (isLiveActiveRef.current || voiceAutoPlayRef.current)
           ) {
             setAssistantState('speaking');
-            liveAudioPlayerRef.current?.playPcmChunk(audioB64, 24000, 'live_ws');
+            const scheduledDur = liveAudioPlayerRef.current?.playPcmChunk(audioB64, 24000, 'live_ws');
+            if (typeof scheduledDur === 'number' && scheduledDur > 0) {
+              chunkDurationMs = scheduledDur;
+            }
           }
+          if (isFirstChunkInTurn) {
+            voiceLatencyTrackerRef.current.markStageEnd('playback_start');
+            voiceLatencyTrackerRef.current.markStageEnd('eos_to_first_audio');
+            voiceLatencyTrackerRef.current.markStageEnd('first_audible_tts');
+            voiceLatencyTrackerRef.current.markStageEnd('voice_response');
+          }
+          // Drive half-duplex gate with real scheduled audio duration (IDLE -> SPEAKING)
+          speechGateRef.current?.onAssistantAudioChunk(chunkDurationMs, 'gemini_live');
         };
 
         const handleAssistantTextEvent = (rawTextChunk: string, turnId?: number) => {
           clearTurnTimeout();
+          if (isLiveActiveRef.current && String(rawTextChunk || '').trim().length > 0) {
+            speechGateRef.current?.onAssistantOutputStarted('gemini_live', 0);
+          }
           if (pendingChatFallbackRef.current) {
             pendingChatFallbackRef.current.answered = true;
           }
@@ -2978,6 +3370,8 @@ export default function App() {
           // Flush any partial/finalized live voice transcripts before advancing turn counter
           flushLiveVoiceTurnToArchive(userSpeechTurnIdRef.current, currentTurnIdRef.current);
           stopAllSpeechPlayback('ws_interrupted');
+          speechGateRef.current?.onPhysicalInterrupt('ws_interrupted');
+          audioStreamEndGuardRef.current.resetTurn();
           isAssistantSpeakingRef.current = false;
           fastEosDetectorRef.current.reset();
           nearFieldGateRef.current.reset();
@@ -3004,15 +3398,27 @@ export default function App() {
           audioDiagnostics.recordSpeakingStateTransition({
             source: 'turn_complete',
             prevSpeaking,
-            nextSpeaking: false,
+            nextSpeaking: activeSourceCount > 0 || queuedAheadMs > 0,
             activeSourceCount,
             queuedAheadMs,
             ts: turnCompleteTs,
           });
-          isAssistantSpeakingRef.current = false;
+          // Do NOT treat server turnComplete as "finished speaking" — transition SPEAKING -> DRAINING
+          // and wait for real Web Audio last scheduled buffer onended before entering SETTLING -> IDLE.
+          speechGateRef.current?.onServerTurnComplete();
+          if (liveAudioPlayerRef.current) {
+            liveAudioPlayerRef.current.notifyTurnCompleteWhenDrained(() => {
+              speechGateRef.current?.onPlaybackDrained();
+            });
+          } else {
+            speechGateRef.current?.onPlaybackDrained();
+          }
+          isAssistantSpeakingRef.current = (speechGateRef.current?.getState() ?? 'IDLE') !== 'IDLE';
           fastEosDetectorRef.current.reset();
           nearFieldGateRef.current.reset();
+          audioStreamEndGuardRef.current.resetTurn();
           voiceLatencyTrackerRef.current.finishTurn(false);
+          setVoiceLatencySummary(voiceLatencyTrackerRef.current.getSummary());
           audioDiagnostics.logSessionSummary('turn_complete');
           currentTurnIdRef.current += 1;
           userSpeechTurnIdRef.current += 1;
@@ -3027,9 +3433,9 @@ export default function App() {
             affectionLevel: Math.min(100, prev.affectionLevel + 1),
           }));
 
-          setTimeout(() => {
+          if ((speechGateRef.current?.getState() ?? 'IDLE') === 'IDLE') {
             setAssistantState(isLiveActiveRef.current ? 'listening' : 'idle');
-          }, 120);
+          }
         };
 
         const triggerGoAwayRotation = () => {
@@ -3083,6 +3489,8 @@ export default function App() {
                 resumptionHandle: resumptionHandleRef.current,
                 includeTools: true,
                 includeFastVad: useFastVadConfigRef.current,
+                silenceDurationMs: getSilenceDurationForResponseSpeed(responseSpeedRef.current),
+                prefixPaddingMs: DEFAULT_PREFIX_PADDING_MS,
               });
               try {
                 ws.send(JSON.stringify(setupPayload));
@@ -3639,6 +4047,9 @@ export default function App() {
             isSessionReadyRef.current = false;
             wsRef.current = null;
             clearWsConnectionTimers();
+            // Never leave the speech gate stuck closed when the socket disconnects
+            speechGateRef.current?.onSocketDisconnected();
+            audioStreamEndGuardRef.current.resetTurn();
 
             const cleanReason = sanitizeGeminiSecret(closeEvent?.reason || '', userApiKey);
             const closeInfo = classifyLiveWsCloseCode(closeEvent?.code, cleanReason);
@@ -4063,6 +4474,7 @@ export default function App() {
           : `Connecting to Gemini Live, ${selectedAffectionNameRef.current}...`
       );
       getAudioContext();
+      liveAudioPlayerRef.current?.warmUpOutput();
 
       // 1. Await real Gemini Live handshake BEFORE activating mic or showing LISTENING
       try {
@@ -4120,8 +4532,8 @@ export default function App() {
         }
         inputAudioCtxRef.current = inputCtx;
         const actualSampleRate = inputCtx.sampleRate || 16000;
-        // ~43–64ms ultra-low-latency audio frames regardless of Android hardware sample rate
-        const processorBufferSize = actualSampleRate <= 24000 ? 1024 : 2048;
+        // 20–35ms low-latency audio frames (512 samples @ 16kHz = 32ms; 1024 @ 48kHz = 21.3ms)
+        const processorBufferSize = actualSampleRate <= 24000 ? 512 : 1024;
         const source = inputCtx.createMediaStreamSource(stream);
         const processor = inputCtx.createScriptProcessor(processorBufferSize, 1, 1);
         const silentSink = inputCtx.createGain();
@@ -4129,8 +4541,15 @@ export default function App() {
         scriptProcessorRef.current = processor;
         fastEosDetectorRef.current.reset();
         nearFieldGateRef.current.reset();
+        nearFieldGateRef.current.setAllowBargeIn(!halfDuplexEnabledRef.current);
+        nearFieldGateRef.current.setSilenceDurationMs(
+          getSilenceDurationForResponseSpeed(responseSpeedRef.current)
+        );
+        nearFieldGateRef.current.setEchoTailHoldoverMs(echoSettleMsRef.current);
         speechHighPassRef.current.reset();
-        isAssistantSpeakingRef.current = false;
+        audioStreamEndGuardRef.current.resetTurn();
+        speechGateRef.current?.resetFrameCounters();
+        isAssistantSpeakingRef.current = (speechGateRef.current?.getState() ?? 'IDLE') !== 'IDLE';
 
         processor.onaudioprocess = (e) => {
           if (isMicMutedRef.current) {
@@ -4151,24 +4570,38 @@ export default function App() {
             );
             return;
           }
+
+          // Half-duplex hard gate: while Zoni is SPEAKING, DRAINING, or SETTLING,
+          // keep recorder running and drop EVERY frame (zero bytes sent, no VAD, no barge-in).
+          const gate = speechGateRef.current;
+          if (gate && !gate.evaluateMicFrame()) {
+            fastEosDetectorRef.current.reset();
+            nearFieldGateRef.current.reset();
+            return;
+          }
+
           const rawChannelData = e.inputBuffer.getChannelData(0);
           // Resample to exact 16,000 Hz PCM + apply 85Hz high-pass filter to remove hum/rumble
           const resampled16k = resampleFloat32Pcm(rawChannelData, actualSampleRate, 16000);
           const pcm16k = speechHighPassRef.current.process(resampled16k);
           const frameDurationMs = (pcm16k.length / 16000) * 1000;
-          const assistantTalking =
-            isAssistantSpeakingRef.current || Boolean(liveAudioPlayerRef.current?.isPlaying());
+          const postReopenGuardActive = gate ? gate.isInPostReopenEchoGuard() : false;
+          const assistantTalking = halfDuplexEnabledRef.current
+            ? postReopenGuardActive
+            : isAssistantSpeakingRef.current || Boolean(liveAudioPlayerRef.current?.isPlaying());
 
-          // Near-field gate suppresses silence, steady ambient noise, and Zoni's playback echo (+260ms tail),
-          // flushes 300ms pre-roll frames on speech onset, adapts EOS timeout to utterance length, and
-          // supports controlled near-field user barge-in interruption while assistant is speaking.
+          // Second line of defense: near-field gate + 300ms post-reopen echo guard.
+          // Voice barge-in is disabled whenever half-duplex mode is ON.
           const gateDecision = nearFieldGateRef.current.processFrame(
             pcm16k,
             frameDurationMs,
             assistantTalking
           );
 
-          if (gateDecision.shouldInterruptAssistant) {
+          if (
+            gateDecision.shouldInterruptAssistant &&
+            (!gate || gate.canAcceptVoiceBargeIn())
+          ) {
             stopAllSpeechPlayback('user_barge_in');
             receivedAudioInTurnRef.current = false;
             setAssistantState('listening');
@@ -4198,6 +4631,7 @@ export default function App() {
               } else {
                 wsRef.current.send(JSON.stringify({ audio: b64 }));
               }
+              audioStreamEndGuardRef.current.onSpeechFrameSent();
             };
 
             if (gateDecision.preRollFramesToFlush.length > 0) {
@@ -4211,13 +4645,16 @@ export default function App() {
 
             if (
               gateDecision.shouldSignalAudioStreamEnd &&
-              wsRef.current?.readyState === WebSocket.OPEN
+              wsRef.current?.readyState === WebSocket.OPEN &&
+              audioStreamEndGuardRef.current.tryConsumeAudioStreamEnd()
             ) {
               voiceLatencyTrackerRef.current.beginTurn();
               voiceLatencyTrackerRef.current.recordStageDurationMs(
                 'speech_endpoint_detection',
                 gateDecision.endpointDetectionLatencyMs
               );
+              voiceLatencyTrackerRef.current.markStageStart('eos_to_first_audio');
+              voiceLatencyTrackerRef.current.markStageStart('network_to_first_byte');
               voiceLatencyTrackerRef.current.markStageStart('gemini_first_token');
               voiceLatencyTrackerRef.current.markStageStart('first_audible_tts');
               voiceLatencyTrackerRef.current.markStageStart('voice_response');
@@ -4529,7 +4966,9 @@ export default function App() {
             if (savedCity) params.set('city', savedCity);
           }
           params.set('lang', activeLanguage);
-          const res = await fetch(buildServerApiUrl(`/api/weather?${params.toString()}`));
+          const res = await fetch(buildServerApiUrl(`/api/weather?${params.toString()}`), {
+            headers: buildBackendAuthHeaders({ Accept: 'application/json' }),
+          });
           const data = await res.json().catch(() => null);
           if (res.ok && data?.report) {
             const weatherReport = data.report as LiveWeatherReport;
@@ -4945,7 +5384,7 @@ export default function App() {
 
       const res = await fetch(buildServerApiUrl('/api/tts'), {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: buildBackendAuthHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify({
           text,
           voice: vitals.selectedVoice,
@@ -4985,13 +5424,37 @@ export default function App() {
     }
   };
 
-  // Interruption
-  const handleInterrupt = () => {
+  // Physical / non-voice interruption (HUD STOP button, Arc Reactor tap, Ctrl+Space):
+  // flushes playback immediately and reopens the microphone straight to IDLE.
+  const handleInterrupt = useCallback((reason?: string | unknown) => {
+    const safeReason =
+      typeof reason === 'string' && reason.trim().length > 0 ? reason : 'user_interrupt_button';
     clearTurnTimeout();
-    stopAllSpeechPlayback('user_interrupt_button');
+    stopAllSpeechPlayback(safeReason);
+    speechGateRef.current?.onPhysicalInterrupt(safeReason);
+    audioStreamEndGuardRef.current.resetTurn();
+    receivedAudioInTurnRef.current = false;
     sendOverSharedWs({ type: 'interrupt' });
-    setAssistantState(isLiveActive ? 'listening' : 'idle');
-  };
+    setAssistantState(isLiveActiveRef.current ? 'listening' : 'idle');
+    if (speechGateRef.current) {
+      setSpeechGateDiagnostics(speechGateRef.current.getDiagnostics());
+    }
+  }, [clearTurnTimeout, sendOverSharedWs, stopAllSpeechPlayback]);
+
+  // Global keyboard interrupt shortcut (Ctrl+Space) when live voice is active
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (!e.ctrlKey || e.code !== 'Space') return;
+      if (!isLiveActiveRef.current) return;
+      const target = e.target as HTMLElement | null;
+      const tag = target?.tagName?.toLowerCase();
+      if (tag === 'input' || tag === 'textarea' || target?.isContentEditable) return;
+      e.preventDefault();
+      handleInterrupt('keyboard_interrupt');
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [handleInterrupt]);
 
   // Reactor Click Action
   const handleReactorClick = async () => {
@@ -5082,6 +5545,9 @@ export default function App() {
       voiceId: vitals.selectedVoice,
       voiceMuted,
       strictAnswerMode,
+      halfDuplexEnabled,
+      responseSpeed,
+      echoSettleMs,
     });
   }, [
     selectedAffectionName,
@@ -5090,6 +5556,9 @@ export default function App() {
     vitals.selectedVoice,
     voiceMuted,
     strictAnswerMode,
+    halfDuplexEnabled,
+    responseSpeed,
+    echoSettleMs,
   ]);
 
   const wasForegroundLiveActiveRef = useRef<boolean>(false);
@@ -5583,6 +6052,7 @@ export default function App() {
           wakeWordStatus={wakeWordStatus}
           savedWakePhrase={savedWakePhrase}
           voiceLifecycleState={voiceLifecycleState}
+          lastRecognizedCommand={lastRecognizedCommand}
           onStartBackgroundWakeWord={handleStartBackgroundWakeWord}
           onStopBackgroundWakeWord={handleStopBackgroundWakeWord}
           onUpdateWakePhrase={handleUpdateWakePhrase}
@@ -5629,6 +6099,14 @@ export default function App() {
           }}
           onToggleStrictAnswerMode={handleToggleStrictAnswerMode}
           onGeminiKeyChanged={handleManualReconnectLive}
+          halfDuplexEnabled={halfDuplexEnabled}
+          responseSpeed={responseSpeed}
+          echoSettleMs={echoSettleMs}
+          speechGateDiagnostics={speechGateDiagnostics}
+          voiceLatencySummary={voiceLatencySummary}
+          onToggleHalfDuplex={handleToggleHalfDuplex}
+          onSelectResponseSpeed={handleSelectResponseSpeed}
+          onChangeEchoSettleMs={handleChangeEchoSettleMs}
         />
       </ErrorBoundary>
 

@@ -20,7 +20,13 @@ import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import com.zoni.jarvis.assistant.R
 import com.zoni.jarvis.assistant.ZoniApplication
+import com.zoni.jarvis.assistant.audio.AssistantSpeechGate
+import com.zoni.jarvis.assistant.audio.AssistantSpeechGateConfig
 import com.zoni.jarvis.assistant.audio.LiveAudioEngine
+import com.zoni.jarvis.assistant.audio.ResponseSpeedPreset
+import com.zoni.jarvis.assistant.audio.SpeechGateSource
+import com.zoni.jarvis.assistant.audio.SpeechGateState
+import com.zoni.jarvis.assistant.audio.estimatePcm16Base64DurationMs
 import com.zoni.jarvis.assistant.data.ZoniPreferences
 import com.zoni.jarvis.assistant.db.ExtractedMemoryFact
 import com.zoni.jarvis.assistant.db.LocalMemoryLogic
@@ -99,7 +105,32 @@ class ZoniForegroundService : Service() {
     private var wakeLockRenewRunnable: Runnable? = null
     private var connectTimeoutRunnable: Runnable? = null
     private var commandNoSpeechTimeoutRunnable: Runnable? = null
+    private var speechGateTickRunnable: Runnable? = null
     private var pendingCommandDebounceJob: Job? = null
+
+    private val speechGate: AssistantSpeechGate = AssistantSpeechGate(
+        initialConfig = AssistantSpeechGateConfig(),
+        onMicPausedForSpeech = {
+            cancelCommandNoSpeechTimeout()
+            liveClient?.sendAudioStreamEnd()
+        },
+        onMicReopened = {
+            serviceHandler.post {
+                if (isServiceRunning && backgroundMode == BackgroundAssistantMode.CONTINUOUS_COMMAND_MODE) {
+                    updateSnapshot(
+                        listening = false,
+                        backgroundCommandMode = true,
+                        commandMicrophoneReady = true,
+                        geminiConnected = liveClient?.isConnected() == true,
+                        voiceState = VoiceLifecycleState.LISTENING
+                    )
+                    if (pendingInitialWakeCommand.isBlank()) {
+                        scheduleCommandNoSpeechTimeout()
+                    }
+                }
+            }
+        }
+    )
 
     private val turnUserTranscripts = ConcurrentHashMap<Int, String>()
     private val turnAssistantTranscripts = ConcurrentHashMap<Int, String>()
@@ -205,11 +236,14 @@ class ZoniForegroundService : Service() {
             }
         }
 
-        voiceSpeaker = BackgroundVoiceSpeaker(applicationContext).also { it.warmUp() }
+        syncSpeechGateFromPreferences()
+
+        voiceSpeaker = BackgroundVoiceSpeaker(applicationContext, speechGate).also { it.warmUp() }
 
         liveAudioEngine = LiveAudioEngine(
             context = applicationContext,
             preferSpeakerAssistantUsage = true,
+            speechGate = speechGate,
             onAudioFocusLost = {
                 Log.i(TAG, "Audio focus lost during background command mode; yielding mic cleanly.")
                 serviceHandler.post {
@@ -246,6 +280,26 @@ class ZoniForegroundService : Service() {
                     disablePersistedPreference = intent?.getBooleanExtra(EXTRA_DISABLE_PREF, true) ?: true
                 )
                 return START_NOT_STICKY
+            }
+
+            ACTION_INTERRUPT_SPEECH -> {
+                // Physical non-voice interrupt from the foreground notification STOP SPEECH button:
+                // flush all playback immediately and reopen the microphone right away.
+                voiceSpeaker?.stop()
+                liveAudioEngine?.stopAllPlayback()
+                speechGate.onPhysicalInterrupt("notification_stop")
+                liveClient?.sendInterrupt()
+                if (backgroundMode == BackgroundAssistantMode.CONTINUOUS_COMMAND_MODE) {
+                    updateSnapshot(
+                        listening = false,
+                        backgroundCommandMode = true,
+                        commandMicrophoneReady = true,
+                        geminiConnected = liveClient?.isConnected() == true,
+                        voiceState = VoiceLifecycleState.LISTENING
+                    )
+                    scheduleCommandNoSpeechTimeout()
+                }
+                return START_STICKY
             }
 
             ACTION_PAUSE_WAKE_WORD -> {
@@ -709,11 +763,13 @@ class ZoniForegroundService : Service() {
                     WakeDiagnosticStage.GREETING_COMPLETED,
                     "played=$played reason=${reason.ifBlank { "ok" }}"
                 )
+                val settleDelayMs = maxOf(SPEECH_ECHO_SETTLE_MS, speechGate.getConfig().settleDurationMs + 40L)
                 serviceHandler.postDelayed({
+                    speechGate.evaluateTimers()
                     if (isServiceRunning && backgroundMode == BackgroundAssistantMode.CONTINUOUS_COMMAND_MODE) {
                         activateBackgroundCommandMode(apiKey = apiKey)
                     }
-                }, SPEECH_ECHO_SETTLE_MS)
+                }, settleDelayMs)
             }
         )
     }
@@ -818,6 +874,7 @@ class ZoniForegroundService : Service() {
                 diagnosticStage = WakeDiagnosticStage.GEMINI_CONNECTING.name
             )
             val userSettings = preferences.getUserSettingsSync()
+            syncSpeechGateFromPreferences()
             client?.connect(
                 apiKey = apiKey,
                 mode = userSettings.activeMode,
@@ -825,13 +882,44 @@ class ZoniForegroundService : Service() {
                 voice = userSettings.selectedVoice,
                 language = userSettings.activeLanguage,
                 forceReconnect = false,
-                strictAnswerMode = userSettings.strictAnswerMode
+                strictAnswerMode = userSettings.strictAnswerMode,
+                silenceDurationMs = ResponseSpeedPreset.fromId(userSettings.responseSpeed).silenceDurationMs
             )
             if (initialCommand.isNotBlank()) {
                 pendingInitialWakeCommand = initialCommand
             }
             scheduleConnectTimeout()
         }
+    }
+
+    private fun syncSpeechGateFromPreferences() {
+        if (!::preferences.isInitialized) return
+        val settings = preferences.getUserSettingsSync()
+        speechGate.updateConfig(
+            halfDuplexEnabled = settings.halfDuplexEnabled,
+            responseSpeed = ResponseSpeedPreset.fromId(settings.responseSpeed),
+            settleDurationMs = settings.echoSettleMs.toLong()
+        )
+    }
+
+    private fun startSpeechGateTicker() {
+        stopSpeechGateTicker()
+        val ticker = object : Runnable {
+            override fun run() {
+                if (!isServiceRunning) return
+                speechGate.evaluateTimers()
+                if (isInBackgroundCommandLifecycle() || speechGate.getState() != SpeechGateState.IDLE) {
+                    serviceHandler.postDelayed(this, 100L)
+                }
+            }
+        }
+        speechGateTickRunnable = ticker
+        serviceHandler.postDelayed(ticker, 100L)
+    }
+
+    private fun stopSpeechGateTicker() {
+        speechGateTickRunnable?.let { serviceHandler.removeCallbacks(it) }
+        speechGateTickRunnable = null
     }
 
     private fun activateBackgroundCommandMicrophone() {
@@ -843,10 +931,17 @@ class ZoniForegroundService : Service() {
         }
 
         cancelConnectTimeout()
+        // Explicit single-owner microphone handoff: guarantee wake-word recognizer is fully stopped first
+        wakeWordEngine?.stopListening()
+        syncSpeechGateFromPreferences()
+        speechGate.resetFrameCounters()
+        speechGate.evaluateTimers()
+        startSpeechGateTicker()
         val engine = liveAudioEngine ?: return
         engine.isMicMuted = false
-        engine.setAssistantSpeaking(false)
+        engine.setAssistantSpeaking(speechGate.getState() != SpeechGateState.IDLE)
         engine.resetEndOfSpeechDetector()
+        engine.warmUpOutput()
 
         val started = engine.startMicrophoneCapture(
             onSpeechEnded = {
@@ -1035,6 +1130,12 @@ class ZoniForegroundService : Service() {
                 if (event.turnId == suppressedGeminiAudioTurnId) return
                 if (preferences.getUserSettingsSync().voiceMuted) return
 
+                cancelCommandNoSpeechTimeout()
+                val chunkDurationMs = estimatePcm16Base64DurationMs(
+                    event.base64Pcm24k,
+                    LiveAudioEngine.OUTPUT_SAMPLE_RATE
+                )
+                speechGate.onAssistantAudioChunk(chunkDurationMs, SpeechGateSource.GEMINI_LIVE)
                 liveAudioEngine?.setAssistantSpeaking(true)
                 updateSnapshot(
                     listening = false,
@@ -1047,6 +1148,11 @@ class ZoniForegroundService : Service() {
             is LiveServerEvent.OutputTranscript -> {
                 if (backgroundMode != BackgroundAssistantMode.CONTINUOUS_COMMAND_MODE) return
                 if (event.turnId == suppressedGeminiAudioTurnId) return
+
+                if (event.text.isNotBlank()) {
+                    cancelCommandNoSpeechTimeout()
+                    speechGate.onAssistantOutputStarted(SpeechGateSource.GEMINI_LIVE, 0L)
+                }
 
                 val (cleanText, action) = MobileAssistantEngine.extractActionTagFromText(event.text)
                 if (action != null) {
@@ -1072,6 +1178,7 @@ class ZoniForegroundService : Service() {
                 if (backgroundMode != BackgroundAssistantMode.CONTINUOUS_COMMAND_MODE) return
                 flushPendingTranscriptsToMemory(executionStatus = "interrupted")
                 liveAudioEngine?.stopAllPlayback()
+                speechGate.onPhysicalInterrupt("ws_interrupted")
                 updateSnapshot(
                     listening = false,
                     backgroundCommandMode = true,
@@ -1087,23 +1194,27 @@ class ZoniForegroundService : Service() {
                 persistTurnToLocalMemory(userText, assistantText)
                 logDiagnostic(WakeDiagnosticStage.COMMAND_PROCESSED, "turnId=${event.turnId} source=gemini_live")
 
-                // Wait for actual AudioTrack buffer drain (assistant playback completion),
-                // then release command mic and automatically return to passive wake-word listening
-                // so no audio feedback loop or dual-mic conflict can ever occur.
+                // Do NOT treat server turnComplete as "finished speaking":
+                // SPEAKING -> DRAINING -> wait for real AudioTrack playbackHeadPosition drain ->
+                // SETTLING (configurable 150-400ms, default 250ms) -> IDLE / wake-word return.
                 val wasSuppressed = (event.turnId == suppressedGeminiAudioTurnId)
                 if (!wasSuppressed) {
+                    speechGate.onServerTurnComplete()
                     updateSnapshot(
                         commandExecutionStatus = "SUCCESS",
                         lastCommandSummary = if (userText.isNotBlank()) "gemini_live: ${userText.take(64)}" else "gemini_live: responded"
                     )
+                    val settleMs = maxOf(SPEECH_ECHO_SETTLE_MS, speechGate.getConfig().settleDurationMs + 40L)
                     liveAudioEngine?.notifyTurnCompleteWhenDrained {
+                        speechGate.onPlaybackDrained()
                         if (backgroundMode == BackgroundAssistantMode.CONTINUOUS_COMMAND_MODE) {
                             logDiagnostic(WakeDiagnosticStage.TTS_PLAYBACK_COMPLETED, "source=gemini_live")
                             serviceHandler.postDelayed({
+                                speechGate.evaluateTimers()
                                 if (backgroundMode == BackgroundAssistantMode.CONTINUOUS_COMMAND_MODE) {
-                                    exitBackgroundCommandModeToWakeWord(reason = "assistant_playback_completed")
+                                    rearmContinuousCommandListening(reason = "gemini_turn_completed")
                                 }
-                            }, SPEECH_ECHO_SETTLE_MS)
+                            }, settleMs)
                         }
                     }
                 }
@@ -1112,6 +1223,7 @@ class ZoniForegroundService : Service() {
             is LiveServerEvent.StatusChanged -> {
                 when (event.status) {
                     WsConnectionStatus.RECONNECTING -> {
+                        speechGate.onSocketDisconnected()
                         if (backgroundMode == BackgroundAssistantMode.CONTINUOUS_COMMAND_MODE) {
                             logDiagnostic(WakeDiagnosticStage.RECONNECTING, "source=gemini_ws")
                             updateSnapshot(
@@ -1124,8 +1236,12 @@ class ZoniForegroundService : Service() {
                             )
                         }
                     }
-                    WsConnectionStatus.ERROR -> {
-                        if (backgroundMode == BackgroundAssistantMode.CONTINUOUS_COMMAND_MODE) {
+                    WsConnectionStatus.ERROR,
+                    WsConnectionStatus.DISCONNECTED -> {
+                        speechGate.onSocketDisconnected()
+                        if (event.status == WsConnectionStatus.ERROR &&
+                            backgroundMode == BackgroundAssistantMode.CONTINUOUS_COMMAND_MODE
+                        ) {
                             logDiagnostic(WakeDiagnosticStage.ERROR, "reason=gemini_ws_status_error", isError = true)
                             updateSnapshot(
                                 geminiConnected = false,
@@ -1460,7 +1576,7 @@ class ZoniForegroundService : Service() {
             logDiagnostic(WakeDiagnosticStage.TTS_PLAYBACK_COMPLETED, "source=local_router muted=${settings.voiceMuted}")
             if (backgroundMode == BackgroundAssistantMode.CONTINUOUS_COMMAND_MODE) {
                 serviceHandler.post {
-                    exitBackgroundCommandModeToWakeWord(reason = "local_action_completed_muted")
+                    rearmContinuousCommandListening(reason = "local_action_completed_muted")
                 }
             }
             return
@@ -1474,12 +1590,14 @@ class ZoniForegroundService : Service() {
 
         val onOutcomeSpoken: () -> Unit = {
             logDiagnostic(WakeDiagnosticStage.TTS_PLAYBACK_COMPLETED, "source=local_router")
+            val settleDelayMs = maxOf(SPEECH_ECHO_SETTLE_MS, speechGate.getConfig().settleDurationMs + 40L)
             serviceHandler.postDelayed({
+                speechGate.evaluateTimers()
                 if (backgroundMode == BackgroundAssistantMode.CONTINUOUS_COMMAND_MODE) {
                     logDiagnostic(WakeDiagnosticStage.COMMAND_PROCESSED, "source=local_router")
-                    exitBackgroundCommandModeToWakeWord(reason = "local_action_playback_completed")
+                    rearmContinuousCommandListening(reason = "local_action_playback_completed")
                 }
-            }, SPEECH_ECHO_SETTLE_MS)
+            }, settleDelayMs)
         }
 
         val speaker = voiceSpeaker
@@ -1493,6 +1611,43 @@ class ZoniForegroundService : Service() {
         } else {
             onOutcomeSpoken()
         }
+    }
+
+    /**
+     * Keeps CONTINUOUS_COMMAND_MODE active after a Gemini Live reply or local device action
+     * finishes speaking, so consecutive voice commands run immediately without requiring
+     * another wake word until the user says "ধন্যবাদ জোনি" / "Stop Listening" or the 7s
+     * no-speech timeout expires.
+     */
+    private fun rearmContinuousCommandListening(reason: String) {
+        if (!isServiceRunning || backgroundMode != BackgroundAssistantMode.CONTINUOUS_COMMAND_MODE) return
+        val transition = BackgroundCommandPolicy.reduce(
+            backgroundMode,
+            BackgroundAssistantEvent.CommandCompleted
+        )
+        if (transition.nextMode != BackgroundAssistantMode.CONTINUOUS_COMMAND_MODE) {
+            exitBackgroundCommandModeToWakeWord(reason = "policy_exit_$reason")
+            return
+        }
+        speechGate.evaluateTimers()
+        liveAudioEngine?.setAssistantSpeaking(false)
+        liveAudioEngine?.resetEndOfSpeechDetector()
+        if (liveClient?.isConnected() != true) {
+            exitBackgroundCommandModeToWakeWord(reason = "socket_closed_after_$reason")
+            return
+        }
+        updateSnapshot(
+            listening = false,
+            backgroundCommandMode = true,
+            commandMicrophoneReady = true,
+            commandMicrophoneStatus = "READY",
+            geminiConnected = true,
+            geminiLiveStatus = "CONNECTED",
+            voiceState = VoiceLifecycleState.LISTENING,
+            diagnosticStage = WakeDiagnosticStage.COMMAND_MICROPHONE_READY.name
+        )
+        updateNotificationIfForeground("I'm listening... — পরবর্তী কমান্ড বলুন (বা 'ধন্যবাদ জোনি' বলুন)")
+        scheduleCommandNoSpeechTimeout()
     }
 
     private fun speakStopAckAndReturnToWakeWord(reason: String) {
@@ -1583,6 +1738,7 @@ class ZoniForegroundService : Service() {
     private fun teardownBackgroundLiveAndAudio() {
         cancelConnectTimeout()
         cancelCommandNoSpeechTimeout()
+        stopSpeechGateTicker()
         flushPendingTranscriptsToMemory(executionStatus = "session_ended")
         pendingBackgroundMicStart = false
         pendingInitialWakeCommand = ""
@@ -1595,6 +1751,7 @@ class ZoniForegroundService : Service() {
         liveAudioEngine?.stopAllPlayback()
         liveAudioEngine?.stopMicrophoneCapture()
         liveClient?.disconnect(clearApiKey = false)
+        speechGate.onSocketDisconnected()
     }
 
     private fun flushPendingTranscriptsToMemory(executionStatus: String) {
@@ -1707,10 +1864,13 @@ class ZoniForegroundService : Service() {
 
     private fun scheduleCommandNoSpeechTimeout() {
         cancelCommandNoSpeechTimeout()
+        // Never run the no-speech idle timeout while Zoni is speaking, draining, or settling
+        if (speechGate.isNoSpeechTimerPaused()) return
         val runnable = Runnable {
             if (isServiceRunning &&
                 backgroundMode == BackgroundAssistantMode.CONTINUOUS_COMMAND_MODE &&
-                _statusFlow.value.voiceState == VoiceLifecycleState.LISTENING
+                _statusFlow.value.voiceState == VoiceLifecycleState.LISTENING &&
+                !speechGate.isNoSpeechTimerPaused()
             ) {
                 Log.i(TAG, "No command spoken within ${COMMAND_NO_SPEECH_TIMEOUT_MS}ms after greeting; returning to wake-word standby.")
                 val transition = BackgroundCommandPolicy.reduce(
@@ -1794,7 +1954,17 @@ class ZoniForegroundService : Service() {
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         )
 
-        return NotificationCompat.Builder(this, ZoniApplication.CHANNEL_FOREGROUND_SERVICE)
+        val interruptIntent = Intent(this, ZoniForegroundService::class.java).apply {
+            action = ACTION_INTERRUPT_SPEECH
+        }
+        val interruptPending = PendingIntent.getService(
+            this,
+            12,
+            interruptIntent,
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        )
+
+        val builder = NotificationCompat.Builder(this, ZoniApplication.CHANNEL_FOREGROUND_SERVICE)
             .setSmallIcon(R.drawable.ic_launcher_foreground)
             .setContentTitle("Zoni AI — Microphone Listening Active")
             .setContentText(statusText)
@@ -1802,6 +1972,12 @@ class ZoniForegroundService : Service() {
             .setSilent(true)
             .setContentIntent(openPending)
             .addAction(0, "OPEN ZONI", openPending)
+
+        if (isInBackgroundCommandLifecycle()) {
+            builder.addAction(0, "STOP SPEECH", interruptPending)
+        }
+
+        return builder
             .addAction(0, "STOP LISTENING", stopPending)
             .setCategory(NotificationCompat.CATEGORY_SERVICE)
             .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
@@ -2057,6 +2233,7 @@ class ZoniForegroundService : Service() {
         const val ACTION_RESUME_WAKE_WORD = "com.zoni.jarvis.assistant.ACTION_RESUME_WAKE_WORD"
         const val ACTION_UPDATE_VOICE_STATE = "com.zoni.jarvis.assistant.ACTION_UPDATE_VOICE_STATE"
         const val ACTION_ACTIVATE_BACKGROUND_COMMAND = "com.zoni.jarvis.assistant.ACTION_ACTIVATE_BACKGROUND_COMMAND"
+        const val ACTION_INTERRUPT_SPEECH = "com.zoni.jarvis.assistant.ACTION_INTERRUPT_SPEECH"
         const val ACTION_STOP = "com.zoni.jarvis.assistant.ACTION_STOP_SERVICE"
         const val EXTRA_STATUS_TEXT = "extra_status_text"
         const val EXTRA_WAKE_PHRASE = "extra_wake_phrase"

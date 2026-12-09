@@ -3,10 +3,20 @@
  */
 
 import { audioDiagnostics } from './audioDiagnostics';
+import type { AssistantSpeechGate } from './assistantSpeechGate';
 
 let sharedAudioContext: AudioContext | null = null;
 let sharedAnalyser: AnalyserNode | null = null;
 let sharedAnalyserConnected = false;
+let registeredSfxSpeechGate: AssistantSpeechGate | null = null;
+
+/**
+ * Registers the active AssistantSpeechGate so procedural chimes (boot/love/alert/pulse)
+ * hold the microphone gate closed while audible during live voice sessions.
+ */
+export function registerProceduralSfxSpeechGate(gate: AssistantSpeechGate | null): void {
+  registeredSfxSpeechGate = gate;
+}
 
 export function getAudioContext(): AudioContext {
   if (!sharedAudioContext || sharedAudioContext.state === 'closed') {
@@ -56,6 +66,23 @@ export function playProceduralSfx(type: 'click' | 'boot' | 'pulse' | 'love' | 'a
   try {
     const ctx = getAudioContext();
     const now = ctx.currentTime;
+    const durationMsByType: Record<typeof type, number> = {
+      click: 60,
+      boot: 620,
+      pulse: 160,
+      love: 920,
+      alert: 250,
+      heartbeat: 240,
+    };
+    // Gate non-click chimes so the live microphone does not hear Zoni's own chime
+    if (registeredSfxSpeechGate && type !== 'click') {
+      const durMs = durationMsByType[type] ?? 250;
+      const gateRef = registeredSfxSpeechGate;
+      gateRef.onLocalSpeechStarted('chime', durMs);
+      setTimeout(() => {
+        gateRef.onLocalSpeechFinished(`chime_${type}_finished`);
+      }, durMs);
+    }
 
     if (type === 'click') {
       const osc = ctx.createOscillator();
@@ -389,6 +416,25 @@ export class NearFieldSpeechGate {
     return this.noiseFloorRms;
   }
 
+  public setAllowBargeIn(allow: boolean): void {
+    this.options.allowBargeIn = Boolean(allow);
+    if (!allow) {
+      this.bargeInAccumMs = 0;
+    }
+  }
+
+  public setSilenceDurationMs(ms: number | undefined): void {
+    if (ms === undefined) {
+      delete this.options.silenceEndMs;
+      return;
+    }
+    this.options.silenceEndMs = Math.max(200, Math.min(1200, Math.round(ms)));
+  }
+
+  public setEchoTailHoldoverMs(ms: number): void {
+    this.options.echoTailHoldoverMs = Math.max(150, Math.min(400, Math.round(ms)));
+  }
+
   /**
    * Computes adaptive end-of-speech silence window based on speaking duration,
    * mid-sentence pauses, and ambient noise floor.
@@ -668,6 +714,9 @@ export class LiveAudioPlayer {
   private analyser: AnalyserNode | null = null;
   private nextPlayTime: number = 0;
   private activeSources: AudioBufferSourceNode[] = [];
+  private playbackGeneration: number = 0;
+  private pendingDrainCallbacks: Array<() => void> = [];
+  private turnCompleteSignaled: boolean = false;
   private diagChunkSeq: number = 0;
   private diagLastChunkArrivalTs: number | null = null;
   private diagHasScheduledChunk: boolean = false;
@@ -698,6 +747,59 @@ export class LiveAudioPlayer {
     return { ctx: this.audioCtx, analyser: this.analyser };
   }
 
+  /**
+   * Pre-warms the Web Audio output pipeline before the first Gemini audio chunk arrives
+   * (resumes AudioContext and plays a 1-sample silent buffer to eliminate hardware startup lag).
+   */
+  public warmUpOutput(): void {
+    try {
+      const { ctx, analyser } = this.ensureContext();
+      if (ctx.state === 'suspended') {
+        void ctx.resume().catch(() => {});
+      }
+      const silent = ctx.createBuffer(1, 1, ctx.sampleRate || 24000);
+      const src = ctx.createBufferSource();
+      src.buffer = silent;
+      src.connect(analyser);
+      src.start(ctx.currentTime);
+      this.nextPlayTime = Math.max(this.nextPlayTime, ctx.currentTime);
+    } catch {
+      // ignore if audio context is not unlocked yet
+    }
+  }
+
+  /**
+   * Registers a callback fired ONLY after the final scheduled AudioBufferSourceNode
+   * finishes playing (`onended`), never prematurely on server `turnComplete`.
+   */
+  public notifyTurnCompleteWhenDrained(callback: () => void): void {
+    this.turnCompleteSignaled = true;
+    if (this.activeSources.length === 0) {
+      this.turnCompleteSignaled = false;
+      callback();
+      return;
+    }
+    this.pendingDrainCallbacks.push(callback);
+  }
+
+  private flushDrainCallbacksIfReady(): void {
+    if (this.activeSources.length > 0) return;
+    audioDiagnostics.recordPlaybackDrained({
+      ctxCurrentTimeSec: this.audioCtx?.currentTime ?? 0,
+    });
+    if (this.turnCompleteSignaled || this.pendingDrainCallbacks.length > 0) {
+      this.turnCompleteSignaled = false;
+      const callbacks = this.pendingDrainCallbacks.splice(0, this.pendingDrainCallbacks.length);
+      for (const cb of callbacks) {
+        try {
+          cb();
+        } catch {
+          // ignore listener errors
+        }
+      }
+    }
+  }
+
   public isPlaying(): boolean {
     return this.activeSources.length > 0;
   }
@@ -712,7 +814,7 @@ export class LiveAudioPlayer {
     return remainingSec > 0 ? Math.round(remainingSec * 100000) / 100 : 0;
   }
 
-  public playPcmChunk(base64Pcm: string, sampleRate = 24000, sourceTag = 'unknown') {
+  public playPcmChunk(base64Pcm: string, sampleRate = 24000, sourceTag = 'unknown'): number {
     const arrivalTs = Date.now();
     const seq = ++this.diagChunkSeq;
     const interChunkArrivalMs =
@@ -788,7 +890,7 @@ export class LiveAudioPlayer {
             ts: arrivalTs,
           });
         }
-        return;
+        return 0;
       }
 
       stage = 'audiobuffer_create';
@@ -802,7 +904,8 @@ export class LiveAudioPlayer {
 
       const currentTime = ctx.currentTime;
       const prevNextPlayTime = this.nextPlayTime;
-      const startTime = Math.max(currentTime, this.nextPlayTime);
+      // Low-latency streaming playback: start first chunk immediately (tiny 5ms scheduling guard, <= 80ms jitter budget)
+      const startTime = Math.max(currentTime + 0.005, this.nextPlayTime);
       const isLateChunk =
         this.diagHasScheduledChunk && prevNextPlayTime > 0 && currentTime > prevNextPlayTime;
       const schedulingGapMs = isLateChunk ? (currentTime - prevNextPlayTime) * 1000 : 0;
@@ -810,6 +913,8 @@ export class LiveAudioPlayer {
       const durationMs = buffer.duration * 1000;
       const isTinyChunk = durationMs < 20;
 
+      const genAtSchedule = this.playbackGeneration;
+      this.turnCompleteSignaled = false;
       source.start(startTime);
       this.nextPlayTime = startTime + buffer.duration;
       this.diagHasScheduledChunk = true;
@@ -839,16 +944,16 @@ export class LiveAudioPlayer {
       });
 
       source.onended = () => {
+        if (genAtSchedule !== this.playbackGeneration) return;
         const idx = this.activeSources.indexOf(source);
         if (idx !== -1) {
           this.activeSources.splice(idx, 1);
         }
         if (this.activeSources.length === 0) {
-          audioDiagnostics.recordPlaybackDrained({
-            ctxCurrentTimeSec: this.audioCtx?.currentTime ?? 0,
-          });
+          this.flushDrainCallbacksIfReady();
         }
       };
+      return durationMs;
     } catch (e) {
       audioDiagnostics.recordInvalidPcmChunk({
         seq,
@@ -870,6 +975,7 @@ export class LiveAudioPlayer {
         });
       }
       console.error('Error playing raw PCM chunk:', e);
+      return 0;
     }
   }
 
@@ -923,8 +1029,13 @@ export class LiveAudioPlayer {
       interruptedActiveResponse,
     });
 
+    this.playbackGeneration += 1;
+    this.turnCompleteSignaled = false;
+    this.pendingDrainCallbacks = [];
+
     for (const src of this.activeSources) {
       try {
+        src.onended = null;
         src.stop();
         src.disconnect();
       } catch (e) {

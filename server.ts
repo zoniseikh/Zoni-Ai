@@ -32,6 +32,28 @@ import {
   type WeatherDayForecast,
   type WeatherIntentScope,
 } from './src/utils/weatherService.ts';
+import {
+  SMART_SOCKET_PROVIDERS,
+  parseSmartSocketVoiceCommand,
+  formatSmartSocketOutcome,
+  type SmartSocketConfigInput,
+} from './src/utils/smartSocketIoT.ts';
+import {
+  SlidingWindowRateLimiter,
+  createApiAuthMiddleware,
+  createRequestTimeoutMiddleware,
+  createSecurityHeadersAndCorsMiddleware,
+  isOriginAllowed,
+  isServerAuthTokenConfigured,
+  redactSecretsFromText,
+  verifyRequestAuth,
+} from './server/security.ts';
+import { SmartSocketManager } from './server/smartSocketService.ts';
+import {
+  formatStartupValidationSummary,
+  getSanitizedEnvDiagnostics,
+  validateBackendEnvironment,
+} from './server/envConfig.ts';
 
 const ZONI_ASSISTANT_TOOLS: FunctionDeclaration[] = ASSISTANT_TOOL_SPECS.map((spec) => {
   const properties: Record<string, any> = {};
@@ -65,26 +87,78 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 const app = express();
-app.use(express.json({ limit: '10mb' }));
+app.set('trust proxy', 1);
 
-// Enable CORS for Android native / WebView / Capacitor apps
-app.use((req, res, next) => {
-  res.header('Access-Control-Allow-Origin', '*');
-  res.header('Access-Control-Allow-Methods', 'GET, POST, DELETE, OPTIONS');
-  res.header('Access-Control-Allow-Headers', 'Content-Type, Authorization');
-  if (req.method === 'OPTIONS') {
-    return res.sendStatus(200);
-  }
-  next();
+// Strict security headers & allowlisted CORS (no wildcard `*` origin)
+app.use(createSecurityHeadersAndCorsMiddleware());
+
+// Request timeout guard (25s) to prevent hung sockets or slowloris exhaustion
+app.use('/api', createRequestTimeoutMiddleware(25000));
+
+// Dedicated 6MB body limit ONLY for screenshot vision uploads; strict 1MB default everywhere else
+app.use('/api/screen/analyze', express.json({ limit: '6mb' }));
+app.use(express.json({ limit: '1mb' }));
+
+// Sliding-window rate limiters (general API, AI compute routes, IoT routes, WS upgrades)
+const generalApiLimiter = new SlidingWindowRateLimiter({
+  windowMs: 60_000,
+  maxRequests: 90,
+  keyPrefix: 'api',
 });
+const aiApiLimiter = new SlidingWindowRateLimiter({
+  windowMs: 60_000,
+  maxRequests: 30,
+  keyPrefix: 'ai',
+});
+const iotApiLimiter = new SlidingWindowRateLimiter({
+  windowMs: 60_000,
+  maxRequests: 30,
+  keyPrefix: 'iot',
+});
+const wsUpgradeLimiter = new SlidingWindowRateLimiter({
+  windowMs: 60_000,
+  maxRequests: 25,
+  keyPrefix: 'ws',
+});
+
+app.use('/api', generalApiLimiter.middleware());
+app.use('/api', createApiAuthMiddleware());
+app.use(['/api/chat', '/api/chat/tool-result', '/api/screen/analyze', '/api/tts', '/api/notifications/smart-reply'], aiApiLimiter.middleware());
+app.use('/api/iot', iotApiLimiter.middleware());
+
+// Smart Light Socket / IoT Manager (real adapters, zero mocked devices)
+const smartSocketManager = new SmartSocketManager();
 
 const cliArgs = process.argv.slice(2);
 const readCliArg = (flag: string): string | undefined => {
+  const prefix = `${flag}=`;
+  const eqArg = cliArgs.find((arg) => arg.startsWith(prefix));
+  if (eqArg) return eqArg.slice(prefix.length);
   const idx = cliArgs.indexOf(flag);
   return idx >= 0 && idx + 1 < cliArgs.length ? cliArgs[idx + 1] : undefined;
 };
-const PORT = Number(readCliArg('--port') || process.env.PORT || 3000);
-const HOST = readCliArg('--host') || process.env.HOST || '0.0.0.0';
+const IS_PRODUCTION = process.env.NODE_ENV === 'production';
+const envValidationReport = validateBackendEnvironment(process.env, {
+  port: readCliArg('--port'),
+  host: readCliArg('--host'),
+});
+for (const line of formatStartupValidationSummary(envValidationReport)) {
+  if (line.includes('[ERROR]')) {
+    console.error(line);
+  } else if (line.includes('[WARN]')) {
+    console.warn(line);
+  } else {
+    console.log(line);
+  }
+}
+if (!envValidationReport.ok) {
+  console.error(
+    '[ZONI-ENV] Backend startup aborted due to invalid environment configuration. Fix the errors above (see ENV_CONFIGURATION_GUIDE.md) and restart.'
+  );
+  process.exit(1);
+}
+const PORT = envValidationReport.port;
+const HOST = envValidationReport.host;
 
 const isGeminiConfigured = (): boolean => Boolean(process.env.GEMINI_API_KEY?.trim());
 
@@ -331,7 +405,8 @@ CRITICAL TOOL RULES:
 2. NEVER invoke any tool for ordinary conversation, greetings, emotional support, jokes, stories, or general knowledge questions (e.g., "তুমি কেমন আছো?", "আজকের দিনটা কেমন?", "What is photosynthesis?"). Respond naturally in text/voice instead.
 3. NEVER fabricate or hallucinate that an action succeeded, a YouTube video opened, an app opened, a call was placed, or a WhatsApp/SMS/chat message was sent or delivered before the real device tool response returns verified=true.
 4. PERMANENT DIRECT EXECUTION POLICY: When the user explicitly requests a direct phone call, WhatsApp message, SMS, supported app chat message (Telegram/Instagram/Messenger), app launch, Android settings screen, Google/YouTube search, YouTube video/thumbnail/Play click, or WhatsApp contact/chat click, IMMEDIATELY call the matching tool (call_contact / send_whatsapp_message / prepare_whatsapp_message / prepare_sms / prepare_app_chat_message / open_app / open_system_settings / search_web / search_youtube / click_youtube_video / click_youtube_search_result / click_visible_element / click_whatsapp_contact / open_whatsapp_chat / type_whatsapp_message / verify_whatsapp_send) directly WITHOUT asking for routine second confirmation. Pass the exact unmodified user message text. Use type_whatsapp_message (NOT send_whatsapp_message) when the user asks ONLY to type without sending. Ask ONLY if multiple contacts or ambiguous video targets match. NEVER guess an unknown phone number, and NEVER claim delivery or read status without verified evidence.
-5. For flashlight control in either chat or Live voice sessions, call flashlight_control with enable=true or enable=false and wait for the real device result.
+5. For Android phone hardware torch/flashlight control ONLY ("টর্চ জ্বালাও", "ফ্ল্যাশলাইট অন করো", "turn on flashlight"), call flashlight_control with enable=true or enable=false.
+6. SMART LIGHT SOCKET / IOT CONTROL (STRICTLY SEPARATE FROM PHONE FLASHLIGHT): For room lights, wall bulbs, smart plugs, or smart sockets ("আমার ঘরের লাইটটা অন করো", "বেডরুমের সকেট অন করো", "রান্নাঘরের লাইট বন্ধ করো", "সব লাইট বন্ধ করো", "সব সকেটের অবস্থা কী?"), NEVER call flashlight_control. Call smart_socket_control, smart_socket_status, or smart_socket_discover and wait for the real verified result. If the smart socket provider is unconfigured or unreachable, report that honestly and guide the user to Settings -> Smart Light Socket Setup. NEVER fabricate that a socket turned on/off without verified=true.
 
 - Current Active Mode: ${mode.toUpperCase()}
   * ROMANTIC: Overflowing love, affectionate concern, sweet girlfriend compliments, soft tone.
@@ -360,6 +435,7 @@ app.get('/health', (_req: Request, res: Response) => {
     status: 'ok',
     service: 'zoni-ai-backend',
     geminiConfigured: isGeminiConfigured(),
+    authProtected: isServerAuthTokenConfigured(),
     uptimeSeconds: Math.floor(process.uptime()),
     timestamp: new Date().toISOString(),
   });
@@ -396,6 +472,87 @@ app.get('/api/status', (req: Request, res: Response) => {
     voiceLifecycleStates: ALL_VOICE_LIFECYCLE_STATES,
     screenAwarenessSupported: geminiConfigured,
     notificationSmartReplySupported: geminiConfigured,
+    smartSocketSupported: true,
+    smartSocketConfigured: smartSocketManager.getPublicConfig().configured,
+    smartSocketProvider: smartSocketManager.getPublicConfig().provider,
+    authProtected: isServerAuthTokenConfigured(),
+    envValidation: getSanitizedEnvDiagnostics(envValidationReport),
+  });
+});
+
+// ============================================================
+// Smart Light Socket / IoT Provider API Endpoints (Real Adapters, Zero Mock Devices)
+// ============================================================
+app.get('/api/iot/config', (_req: Request, res: Response) => {
+  res.json({
+    config: smartSocketManager.getPublicConfig(),
+    providers: SMART_SOCKET_PROVIDERS,
+  });
+});
+
+app.post('/api/iot/config', (req: Request, res: Response) => {
+  const input = (req.body || {}) as SmartSocketConfigInput;
+  const result = smartSocketManager.updateConfig(input);
+  if (!result.ok) {
+    return res.status(400).json({
+      error: result.error || 'Invalid Smart Socket configuration.',
+      config: result.config,
+    });
+  }
+  res.json({
+    ok: true,
+    config: result.config,
+  });
+});
+
+app.post('/api/iot/discover', async (_req: Request, res: Response) => {
+  const result = await smartSocketManager.discoverDevices();
+  res.status(result.status === 'not_configured' ? 400 : 200).json({
+    result,
+    config: smartSocketManager.getPublicConfig(),
+  });
+});
+
+app.post('/api/iot/control', async (req: Request, res: Response) => {
+  const rawAction = String(req.body?.action || '').trim().toLowerCase();
+  if (rawAction !== 'on' && rawAction !== 'off') {
+    return res.status(400).json({
+      error: 'Invalid smart socket action. Must be "on" or "off".',
+      code: 'INVALID_REQUEST',
+    });
+  }
+  const target = typeof req.body?.target === 'string' ? req.body.target.trim().slice(0, 120) : undefined;
+  const room = typeof req.body?.room === 'string' ? req.body.room.trim().slice(0, 60) : undefined;
+  const allDevices = Boolean(req.body?.all_devices ?? req.body?.allDevices);
+  const lang = typeof req.body?.lang === 'string' ? req.body.lang : 'bn-BD';
+  const affectionName = typeof req.body?.affectionName === 'string' ? req.body.affectionName.trim().slice(0, 60) : 'Boss';
+
+  const result = await smartSocketManager.controlSockets({
+    action: rawAction,
+    target,
+    room,
+    allDevices,
+  });
+
+  res.json({
+    result,
+    spokenReply: formatSmartSocketOutcome(result, lang, affectionName),
+    config: smartSocketManager.getPublicConfig(),
+  });
+});
+
+app.get('/api/iot/status', async (req: Request, res: Response) => {
+  const target = typeof req.query.target === 'string' ? req.query.target.trim().slice(0, 120) : undefined;
+  const room = typeof req.query.room === 'string' ? req.query.room.trim().slice(0, 60) : undefined;
+  const allDevices = req.query.all_devices === 'true' || req.query.allDevices === 'true' || (!target && !room);
+  const lang = typeof req.query.lang === 'string' ? req.query.lang : 'bn-BD';
+  const affectionName = typeof req.query.affectionName === 'string' ? req.query.affectionName.trim().slice(0, 60) : 'Boss';
+
+  const result = await smartSocketManager.getSocketsStatus({ target, room, allDevices });
+  res.json({
+    result,
+    spokenReply: formatSmartSocketOutcome(result, lang, affectionName),
+    config: smartSocketManager.getPublicConfig(),
   });
 });
 
@@ -532,10 +689,7 @@ app.post('/api/screen/analyze', async (req: Request, res: Response) => {
       });
     }
 
-    const headerKey = typeof req.headers['x-gemini-api-key'] === 'string' ? req.headers['x-gemini-api-key'].trim() : '';
-    const ai = headerKey
-      ? new GoogleGenAI({ apiKey: headerKey, httpOptions: { headers: { 'User-Agent': 'aistudio-build' } } })
-      : getGeminiClient();
+    const ai = getGeminiClient();
 
     const langInstruction =
       lang === 'bn-BD'
@@ -1102,21 +1256,52 @@ app.post('/api/tts', async (req: Request, res: Response) => {
 });
 
 const server = createServer(app);
-const wss = new WebSocketServer({ noServer: true });
+const wss = new WebSocketServer({
+  noServer: true,
+  maxPayload: 256 * 1024, // 256 KB strict frame cap protects against memory exhaustion
+});
 
-// WebSocket Upgrade handling for Gemini Live route (/live)
+// WebSocket Upgrade handling for Gemini Live route (/live) with Origin, Auth & Rate Limit enforcement
 server.on('upgrade', (request, socket, head) => {
   try {
     const host = request.headers.host || 'localhost';
     const urlObj = new URL(request.url || '', `http://${host}`);
 
-    if (urlObj.pathname === '/live' || urlObj.pathname.startsWith('/live/') || urlObj.pathname.startsWith('/live')) {
-      wss.handleUpgrade(request, socket, head, (ws: WebSocket) => {
-        wss.emit('connection', ws, request);
-      });
+    if (urlObj.pathname !== '/live' && urlObj.pathname !== '/live/') {
+      socket.write('HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n');
+      socket.destroy();
       return;
     }
-  } catch (err) {
+
+    const origin = typeof request.headers.origin === 'string' ? request.headers.origin : undefined;
+    if (!isOriginAllowed(origin, host)) {
+      socket.write('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n');
+      socket.destroy();
+      return;
+    }
+
+    const authCheck = verifyRequestAuth(request);
+    if (!authCheck.authorized) {
+      socket.write('HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n');
+      socket.destroy();
+      return;
+    }
+
+    const forwarded = typeof request.headers['x-forwarded-for'] === 'string'
+      ? request.headers['x-forwarded-for'].split(',')[0].trim()
+      : '';
+    const clientIp = forwarded || request.socket.remoteAddress || 'local';
+    const rateVerdict = wsUpgradeLimiter.check(clientIp);
+    if (!rateVerdict.allowed) {
+      socket.write('HTTP/1.1 429 Too Many Requests\r\nConnection: close\r\n\r\n');
+      socket.destroy();
+      return;
+    }
+
+    wss.handleUpgrade(request, socket, head, (ws: WebSocket) => {
+      wss.emit('connection', ws, request);
+    });
+  } catch {
     socket.destroy();
   }
 });
@@ -1138,14 +1323,7 @@ function sanitizeErrorMessage(err: any, fallback: string = 'Unknown Live API err
       ? String(err)
       : '';
   const raw = extracted.trim() || fallback;
-  const apiKey = process.env.GEMINI_API_KEY;
-  let cleaned = raw;
-  if (apiKey && apiKey.length > 4) {
-    cleaned = cleaned.split(apiKey).join('[REDACTED]');
-  }
-  cleaned = cleaned.replace(/AIza[0-9A-Za-z_\-]{12,}/g, '[REDACTED]');
-  cleaned = cleaned.replace(/AQ\.[0-9A-Za-z._\-]{12,}/g, '[REDACTED]');
-  return cleaned.replace(/key=[A-Za-z0-9._\-~+=]+/gi, 'key=[REDACTED]');
+  return redactSecretsFromText(raw);
 }
 
 // Gemini Live real-time bidirectional voice + Chat Box connection handler
@@ -1398,11 +1576,13 @@ wss.on('connection', async (clientWs: WebSocket, request: any) => {
         // Advance user speech turn counter so subsequent spoken input gets a fresh bubble after this typed message
         userSpeechTurnId += 1;
 
-        // Check if text is a direct hardware flashlight command
-        if (isFlashlightOnCommand(safeText)) {
-          sendToClient({ type: 'flashlight', enable: true });
-        } else if (isFlashlightOffCommand(safeText)) {
-          sendToClient({ type: 'flashlight', enable: false });
+        // Check if text is a direct hardware flashlight command (never intercept external smart socket commands)
+        if (!parseSmartSocketVoiceCommand(safeText)) {
+          if (isFlashlightOnCommand(safeText)) {
+            sendToClient({ type: 'flashlight', enable: true });
+          } else if (isFlashlightOffCommand(safeText)) {
+            sendToClient({ type: 'flashlight', enable: false });
+          }
         }
 
         // Check if text is a deterministic Asia/Kolkata time, date, or weekday query
@@ -1464,8 +1644,27 @@ wss.on('connection', async (clientWs: WebSocket, request: any) => {
     }
   };
 
+  // Per-socket message rate limiter (120 msgs/sec accommodates 16kHz PCM streaming while stopping WS floods)
+  let wsMsgWindowStart = Date.now();
+  let wsMsgWindowCount = 0;
+
   // Register message listener immediately so early messages during setup are queued
   clientWs.on('message', (rawData: any) => {
+    const nowMs = Date.now();
+    if (nowMs - wsMsgWindowStart >= 1000) {
+      wsMsgWindowStart = nowMs;
+      wsMsgWindowCount = 0;
+    }
+    wsMsgWindowCount += 1;
+    if (wsMsgWindowCount > 120) {
+      sendToClient({
+        type: 'error',
+        code: 'WS_RATE_LIMITED',
+        retryable: true,
+        message: 'Too many WebSocket messages per second. Slowing down stream.',
+      });
+      return;
+    }
     handleIncomingClientPayload(rawData.toString());
   });
 
@@ -1483,6 +1682,10 @@ wss.on('connection', async (clientWs: WebSocket, request: any) => {
     const requestedHandle = urlObj.searchParams.get('handle')?.trim() || undefined;
 
     const strictAnswerMode = urlObj.searchParams.get('strictAnswer') !== 'false';
+    const rawSilenceParam = Number(urlObj.searchParams.get('silenceMs'));
+    const silenceDurationMs = Number.isFinite(rawSilenceParam)
+      ? Math.max(200, Math.min(1200, Math.round(rawSilenceParam)))
+      : 300;
     const ai = getGeminiClient();
     const systemInstruction = buildSystemInstruction(mode, nickname, undefined, lang, strictAnswerMode);
 
@@ -1506,8 +1709,8 @@ wss.on('connection', async (clientWs: WebSocket, request: any) => {
             disabled: false,
             startOfSpeechSensitivity: 'START_SENSITIVITY_HIGH',
             endOfSpeechSensitivity: 'END_SENSITIVITY_HIGH',
-            prefixPaddingMs: 120,
-            silenceDurationMs: 320,
+            prefixPaddingMs: 100,
+            silenceDurationMs,
           },
         };
       }
@@ -1576,10 +1779,12 @@ wss.on('connection', async (clientWs: WebSocket, request: any) => {
                 turnId: userSpeechTurnId,
               });
 
-              if (isFlashlightOnCommand(userTranscription)) {
-                sendToClient({ type: 'flashlight', enable: true });
-              } else if (isFlashlightOffCommand(userTranscription)) {
-                sendToClient({ type: 'flashlight', enable: false });
+              if (!parseSmartSocketVoiceCommand(userTranscription)) {
+                if (isFlashlightOnCommand(userTranscription)) {
+                  sendToClient({ type: 'flashlight', enable: true });
+                } else if (isFlashlightOffCommand(userTranscription)) {
+                  sendToClient({ type: 'flashlight', enable: false });
+                }
               }
             }
 
@@ -1779,14 +1984,13 @@ wss.on('connection', async (clientWs: WebSocket, request: any) => {
 let viteDevServer: { close: () => Promise<void> } | null = null;
 
 const setupFrontend = async () => {
-  const isProduction = process.env.NODE_ENV === 'production';
-  if (!isProduction) {
+  if (!IS_PRODUCTION) {
     const hmrDisabled = process.env.DISABLE_HMR === 'true';
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
       server: {
         middlewareMode: true,
-        hmr: { server },
+        hmr: hmrDisabled ? false : undefined,
         watch: hmrDisabled ? null : undefined,
       },
       appType: 'spa',

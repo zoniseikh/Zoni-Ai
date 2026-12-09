@@ -122,7 +122,7 @@ class AssistantUpgradeUnitTest {
 
     @Test
     fun categoryCD_actionProtocolAllowlistAndConfirmationEnforcement() {
-        assertEquals(41, AllowedActionType.entries.size)
+        assertEquals(44, AllowedActionType.entries.size)
         assertEquals(AllowedActionType.CONTACT_SEARCH, AllowedActionType.fromToolName("search_contacts"))
         assertEquals(AllowedActionType.FLASHLIGHT_CONTROL, AllowedActionType.fromToolName("set_flashlight"))
         assertEquals(AllowedActionType.PREPARE_APP_CHAT_MESSAGE, AllowedActionType.fromToolName("prepare_app_chat_message"))
@@ -144,6 +144,9 @@ class AssistantUpgradeUnitTest {
         assertEquals(AllowedActionType.CAPTURE_SCREENSHOT, AllowedActionType.fromToolName("capture_screenshot"))
         assertEquals(AllowedActionType.ANALYZE_SCREEN, AllowedActionType.fromToolName("analyze_screen"))
         assertEquals(AllowedActionType.GET_WEATHER, AllowedActionType.fromToolName("get_weather"))
+        assertEquals(AllowedActionType.SMART_SOCKET_CONTROL, AllowedActionType.fromToolName("smart_socket_control"))
+        assertEquals(AllowedActionType.SMART_SOCKET_STATUS, AllowedActionType.fromToolName("smart_socket_status"))
+        assertEquals(AllowedActionType.SMART_SOCKET_DISCOVER, AllowedActionType.fromToolName("smart_socket_discover"))
 
         // Explicit communication actions execute directly without routine confirmation gates
         val (waReq, waErr) = ActionProtocolValidator.validate(

@@ -161,14 +161,14 @@ class NearFieldVoiceGate(
     private val snrStartMultiplier: Float = 2.65f,
     private val snrContinueMultiplier: Float = 1.75f,
     private val minSpeechMs: Long = 130L,
-    private val silenceEndMs: Long = 0L, // <= 0 enables adaptive EOS timeout
+    private var silenceEndMs: Long = 0L, // <= 0 enables adaptive EOS timeout
     private val shortCommandSilenceMs: Long = 260L,
     private val normalSilenceMs: Long = 380L,
     private val longUtteranceSilenceMs: Long = 520L,
     private val hangoverMs: Long = 180L,
-    private val echoTailHoldoverMs: Long = 260L,
-    private val maxPreRollFrames: Int = 6, // 6 * 50ms = 300ms pre-roll
-    private val allowBargeIn: Boolean = false,
+    private var echoTailHoldoverMs: Long = 260L,
+    private val maxPreRollFrames: Int = 10, // 10 * 30ms = 300ms pre-roll
+    private var allowBargeIn: Boolean = false,
     private val bargeInMinRms: Float = 0.085f,
     private val bargeInHoldMs: Long = 120L,
     private val primarySpeakerContinueRatio: Float = 0.25f
@@ -183,6 +183,21 @@ class NearFieldVoiceGate(
     private var wasAssistantSpeaking: Boolean = false
     private var bargeInAccumMs: Long = 0L
     private val preRollQueue = ArrayDeque<ByteArray>()
+
+    fun setAllowBargeIn(enabled: Boolean) {
+        allowBargeIn = enabled
+        if (!enabled) {
+            bargeInAccumMs = 0L
+        }
+    }
+
+    fun setSilenceDurationMs(ms: Long) {
+        silenceEndMs = if (ms <= 0L) 0L else ms.coerceIn(200L, 1200L)
+    }
+
+    fun setEchoTailHoldoverMs(ms: Long) {
+        echoTailHoldoverMs = ms.coerceIn(150L, 400L)
+    }
 
     fun reset() {
         inSpeech = false
@@ -488,7 +503,8 @@ class LiveAudioEngine(
     private val context: Context? = null,
     private val onAmplitudeChanged: (Float) -> Unit = {},
     private val onAudioFocusLost: (Int) -> Unit = {},
-    private val preferSpeakerAssistantUsage: Boolean = false
+    private val preferSpeakerAssistantUsage: Boolean = false,
+    private var speechGate: AssistantSpeechGate? = null
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
@@ -505,6 +521,8 @@ class LiveAudioEngine(
     private var audioTrack: AudioTrack? = null
     private val playbackLock = Any()
     private val playbackGeneration = AtomicLong(0L)
+    private var totalFramesWritten: Long = 0L
+    private var headBaselineUnsigned: Long = 0L
 
     @Volatile
     private var isAssistantSpeakingNow: Boolean = false
@@ -518,19 +536,31 @@ class LiveAudioEngine(
     private var focusRequest: AudioFocusRequest? = null
     private var hasAudioFocus: Boolean = false
 
+    fun attachSpeechGate(gate: AssistantSpeechGate?) {
+        speechGate = gate
+    }
+
     private val focusChangeListener = AudioManager.OnAudioFocusChangeListener { focusChange ->
         when (focusChange) {
-            AudioManager.AUDIOFOCUS_LOSS,
-            AudioManager.AUDIOFOCUS_LOSS_TRANSIENT -> {
+            AudioManager.AUDIOFOCUS_LOSS -> {
                 hasAudioFocus = false
                 stopAllPlayback()
+                speechGate?.onAudioFocusLostTransient()
                 onAudioFocusLost(focusChange)
             }
+            AudioManager.AUDIOFOCUS_LOSS_TRANSIENT -> {
+                // Transient loss (e.g. notification chime): pause/flush playback and keep
+                // AssistantSpeechGate consistent without killing the live WebSocket session.
+                hasAudioFocus = false
+                stopAllPlayback()
+                speechGate?.onAudioFocusLostTransient()
+            }
             AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK -> {
-                // Lower transient interference gently without crashing
+                // Lower transient interference gently without crashing or closing the session
             }
             AudioManager.AUDIOFOCUS_GAIN -> {
                 hasAudioFocus = true
+                speechGate?.onAudioFocusRegained()
             }
         }
     }
@@ -689,13 +719,33 @@ class LiveAudioEngine(
             captureJob = scope.launch {
                 val readBuffer = ByteArray(CHUNK_BYTES)
                 val highPass = SpeechHighPassFilter()
+                val initialGateCfg = speechGate?.getConfig()
                 val nearFieldGate = NearFieldVoiceGate(
-                    allowBargeIn = (echoCanceler?.enabled == true)
+                    silenceEndMs = speechGate?.getSilenceDurationMs()?.toLong() ?: 300L,
+                    echoTailHoldoverMs = initialGateCfg?.settleDurationMs ?: 250L,
+                    maxPreRollFrames = 10,
+                    allowBargeIn = (initialGateCfg?.halfDuplexEnabled == false) && (echoCanceler?.enabled == true)
                 )
 
                 while (isActive) {
                     val read = recorder.read(readBuffer, 0, readBuffer.size)
                     if (read > 0 && !isMicMuted) {
+                        val gate = speechGate
+                        if (gate != null) {
+                            val cfg = gate.getConfig()
+                            nearFieldGate.setAllowBargeIn(!cfg.halfDuplexEnabled && (echoCanceler?.enabled == true))
+                            nearFieldGate.setSilenceDurationMs(gate.getSilenceDurationMs().toLong())
+                            nearFieldGate.setEchoTailHoldoverMs(cfg.settleDurationMs)
+                            // Half-duplex hard gate: keep AudioRecord running and drop EVERY frame
+                            // while Zoni is SPEAKING, DRAINING, or SETTLING (zero bytes sent, no VAD, no barge-in).
+                            if (!gate.evaluateMicFrame()) {
+                                nearFieldGate.reset()
+                                highPass.reset()
+                                onAmplitudeChanged(0f)
+                                continue
+                            }
+                        }
+
                         val frameMs = ((read / 2) * 1000L) / INPUT_SAMPLE_RATE
                         if (resetEosRequested) {
                             nearFieldGate.reset()
@@ -706,23 +756,34 @@ class LiveAudioEngine(
                         // Remove DC offset and low-frequency rumble (<85 Hz) without damaging speech
                         highPass.processPcm16LeInPlace(readBuffer, read)
 
+                        // Second line of defense: hardware AEC + 300ms post-reopen echo guard
+                        val gateHalfDuplex = gate?.getConfig()?.halfDuplexEnabled == true
+                        val assistantEchoGuard = if (gateHalfDuplex) {
+                            gate?.isInPostReopenEchoGuard() == true
+                        } else {
+                            isAssistantSpeakingNow
+                        }
+
                         val gateDecision = nearFieldGate.processPcm16LeFrame(
                             pcm16Le = readBuffer,
                             length = read,
                             frameDurationMs = frameMs,
-                            isAssistantSpeaking = isAssistantSpeakingNow
+                            isAssistantSpeaking = assistantEchoGuard
                         )
 
-                        // Controlled near-field barge-in: immediately stop assistant playback so user speaks cleanly
-                        if (gateDecision.shouldInterruptAssistant) {
+                        // Voice barge-in is disabled whenever half-duplex mode is ON
+                        if (gateDecision.shouldInterruptAssistant && (gate == null || gate.canAcceptVoiceBargeIn())) {
                             isAssistantSpeakingNow = false
                             synchronized(playbackLock) {
                                 try {
                                     audioTrack?.pause()
                                     audioTrack?.flush()
+                                    totalFramesWritten = 0L
+                                    headBaselineUnsigned = readUnsignedHeadFrames(audioTrack)
                                 } catch (_: Exception) {
                                 }
                             }
+                            gate?.onPhysicalInterrupt("voice_barge_in")
                             onBargeInDetected()
                         }
 
@@ -795,6 +856,28 @@ class LiveAudioEngine(
         onAmplitudeChanged(0f)
     }
 
+    /**
+     * Pre-warms the low-latency AudioTrack so the first streamed audio chunk plays with
+     * minimal startup jitter (no cold AudioTrack allocation delay on the first reply).
+     */
+    fun warmUpOutput() {
+        scope.launch(playbackDispatcher) {
+            try {
+                ensureAudioTrack()
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    private fun readUnsignedHeadFrames(track: AudioTrack?): Long {
+        if (track == null || track.state != AudioTrack.STATE_INITIALIZED) return 0L
+        return try {
+            track.playbackHeadPosition.toLong() and 0xFFFFFFFFL
+        } catch (_: Exception) {
+            0L
+        }
+    }
+
     private fun ensureAudioTrack(): AudioTrack? {
         synchronized(playbackLock) {
             audioTrack?.let {
@@ -820,6 +903,8 @@ class LiveAudioEngine(
             } else {
                 AudioAttributes.USAGE_VOICE_COMMUNICATION
             }
+            // Keep jitter buffer tight (~<=80ms -> 3840 bytes at 24kHz PCM16 mono) while respecting device minBuf
+            val lowLatencyBufBytes = maxOf(minBuf, 3840)
             val trackBuilder = AudioTrack.Builder()
                 .setAudioAttributes(
                     AudioAttributes.Builder()
@@ -834,7 +919,7 @@ class LiveAudioEngine(
                         .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
                         .build()
                 )
-                .setBufferSizeInBytes(maxOf(minBuf, 4800))
+                .setBufferSizeInBytes(lowLatencyBufBytes)
                 .setTransferMode(AudioTrack.MODE_STREAM)
 
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -842,9 +927,10 @@ class LiveAudioEngine(
             }
 
             val track = trackBuilder.build()
-
             track.play()
             audioTrack = track
+            totalFramesWritten = 0L
+            headBaselineUnsigned = readUnsignedHeadFrames(track)
             return track
         }
     }
@@ -864,7 +950,10 @@ class LiveAudioEngine(
                         playbackGeneration.get() == expectedGen &&
                         track.state == AudioTrack.STATE_INITIALIZED
                     ) {
-                        track.write(pcmBytes, 0, pcmBytes.size, AudioTrack.WRITE_BLOCKING)
+                        val written = track.write(pcmBytes, 0, pcmBytes.size, AudioTrack.WRITE_BLOCKING)
+                        if (written > 0) {
+                            totalFramesWritten += (written / 2).toLong()
+                        }
                     }
                 }
             } catch (_: Exception) {
@@ -875,14 +964,59 @@ class LiveAudioEngine(
 
     /**
      * Waits strictly in FIFO order on [playbackDispatcher] until all previously queued PCM chunks
-     * finish writing to AudioTrack, plus a short hardware buffer drain cushion, before notifying
-     * that assistant speech has actually completed.
+     * finish writing to AudioTrack AND `AudioTrack.playbackHeadPosition` genuinely catches up to
+     * `totalFramesWritten`, before notifying [onDrained] so AssistantSpeechGate moves
+     * DRAINING -> SETTLING only after hardware playback has truly ended.
      */
     fun notifyTurnCompleteWhenDrained(onDrained: () -> Unit) {
         val expectedGen = playbackGeneration.get()
         scope.launch(playbackDispatcher) {
             if (playbackGeneration.get() != expectedGen) return@launch
-            delay(140L)
+
+            val snapshot = synchronized(playbackLock) {
+                Triple(audioTrack, totalFramesWritten, headBaselineUnsigned)
+            }
+            val track = snapshot.first
+            val targetFrames = snapshot.second
+            val baseline = snapshot.third
+
+            if (track != null &&
+                track.state == AudioTrack.STATE_INITIALIZED &&
+                targetFrames > 0L
+            ) {
+                val initialPlayed = ((readUnsignedHeadFrames(track) - baseline) and 0xFFFFFFFFL)
+                val initialRemainingFrames = (targetFrames - initialPlayed).coerceAtLeast(0L)
+                val expectedRemainingMs = (initialRemainingFrames * 1000L) / OUTPUT_SAMPLE_RATE
+                val maxWaitMs = maxOf(expectedRemainingMs + 1500L, 2000L).coerceAtMost(30_000L)
+                val deadlineMs = System.currentTimeMillis() + maxWaitMs
+                var lastHead = initialPlayed
+                var stalledSinceMs = System.currentTimeMillis()
+
+                while (isActive && playbackGeneration.get() == expectedGen) {
+                    if (track.state != AudioTrack.STATE_INITIALIZED ||
+                        track.playState != AudioTrack.PLAYSTATE_PLAYING
+                    ) {
+                        break
+                    }
+                    val currentPlayed = ((readUnsignedHeadFrames(track) - baseline) and 0xFFFFFFFFL)
+                    if (currentPlayed >= targetFrames) {
+                        break
+                    }
+                    val now = System.currentTimeMillis()
+                    if (currentPlayed != lastHead) {
+                        lastHead = currentPlayed
+                        stalledSinceMs = now
+                    } else if (now - stalledSinceMs >= 650L) {
+                        // Hardware playback head stopped advancing (e.g. buffer already drained cleanly)
+                        break
+                    }
+                    if (now >= deadlineMs) {
+                        break
+                    }
+                    delay(15L)
+                }
+            }
+
             if (playbackGeneration.get() != expectedGen) return@launch
             isAssistantSpeakingNow = false
             resetEosRequested = true
@@ -899,6 +1033,8 @@ class LiveAudioEngine(
             try {
                 audioTrack?.pause()
                 audioTrack?.flush()
+                totalFramesWritten = 0L
+                headBaselineUnsigned = readUnsignedHeadFrames(audioTrack)
             } catch (_: Exception) {
             }
         }
@@ -914,6 +1050,8 @@ class LiveAudioEngine(
             } catch (_: Exception) {
             }
             audioTrack = null
+            totalFramesWritten = 0L
+            headBaselineUnsigned = 0L
         }
     }
 
@@ -937,7 +1075,7 @@ class LiveAudioEngine(
     companion object {
         const val INPUT_SAMPLE_RATE = 16000
         const val OUTPUT_SAMPLE_RATE = 24000
-        // 50ms low-latency capture chunks at 16kHz 16-bit mono (1600 bytes)
-        const val CHUNK_BYTES = 1600
+        // 30ms low-latency capture chunks at 16kHz 16-bit mono (960 bytes = 480 samples)
+        const val CHUNK_BYTES = 960
     }
 }

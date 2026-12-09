@@ -85,8 +85,27 @@ class GeminiByokConfigTest {
         assertFalse(aad.getBoolean("disabled"))
         assertEquals("START_SENSITIVITY_HIGH", aad.getString("startOfSpeechSensitivity"))
         assertEquals("END_SENSITIVITY_HIGH", aad.getString("endOfSpeechSensitivity"))
-        assertEquals(120, aad.getInt("prefixPaddingMs"))
-        assertEquals(320, aad.getInt("silenceDurationMs"))
+        assertEquals(100, aad.getInt("prefixPaddingMs"))
+        assertEquals(300, aad.getInt("silenceDurationMs"))
+
+        // Verify minimum 200ms silenceDurationMs clamp
+        val fastClamped = JSONObject(
+            ZoniLiveSessionClient.buildDirectSetupPayload(
+                model = "gemini-2.5-flash-native-audio-preview-12-2025",
+                mode = CompanionMode.ROMANTIC,
+                affectionName = "Boss",
+                voice = VoiceProfile.KORE,
+                language = SupportedLanguage.BENGALI,
+                silenceDurationMs = 90
+            )
+        )
+        assertEquals(
+            200,
+            fastClamped.getJSONObject("setup")
+                .getJSONObject("realtimeInputConfig")
+                .getJSONObject("automaticActivityDetection")
+                .getInt("silenceDurationMs")
+        )
         assertEquals(
             "Kore",
             setup.getJSONObject("generationConfig")

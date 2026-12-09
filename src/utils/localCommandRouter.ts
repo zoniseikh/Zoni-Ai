@@ -496,6 +496,18 @@ export function formatImmediateLocalFeedback(
       if (lang === 'bn-BD') return 'টর্চ আপডেট করা হয়েছে।';
       if (lang === 'hi-IN') return 'टॉर्च अपडेट कर दी गई है।';
       return 'Flashlight updated.';
+    case 'smart_socket_control':
+      if (lang === 'bn-BD') return cleanTarget ? `${cleanTarget} স্মার্ট সকেট যাচাই করে আপডেট করা হয়েছে।` : 'স্মার্ট সকেট যাচাই করে আপডেট করা হয়েছে।';
+      if (lang === 'hi-IN') return cleanTarget ? `${cleanTarget} स्मार्ट सॉकेट सत्यापित करके अपडेट किया गया।` : 'स्मार्ट सॉकेट अपडेट कर दिया गया।';
+      return cleanTarget ? `Updated and verified ${cleanTarget} smart socket.` : 'Smart socket updated and verified.';
+    case 'smart_socket_status':
+      if (lang === 'bn-BD') return 'স্মার্ট সকেটের অবস্থা যাচাই করা হয়েছে।';
+      if (lang === 'hi-IN') return 'स्मार्ट सॉकेट की स्थिति जांच ली गई है।';
+      return 'Checked smart socket status.';
+    case 'smart_socket_discover':
+      if (lang === 'bn-BD') return 'স্মার্ট সকেট ডিভাইস খোঁজা সম্পন্ন হয়েছে।';
+      if (lang === 'hi-IN') return 'स्मार्ट सॉकेट डिवाइस खोज पूरी हो गई।';
+      return 'Smart socket discovery complete.';
     default:
       if (lang === 'bn-BD') return 'হয়ে গেছে।';
       if (lang === 'hi-IN') return 'हो गया।';

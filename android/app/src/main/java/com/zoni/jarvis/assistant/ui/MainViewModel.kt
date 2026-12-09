@@ -5,7 +5,13 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.zoni.jarvis.assistant.ZoniApplication
 import com.zoni.jarvis.assistant.action.TypedActionRequest
+import com.zoni.jarvis.assistant.audio.AssistantSpeechGate
+import com.zoni.jarvis.assistant.audio.AssistantSpeechGateConfig
 import com.zoni.jarvis.assistant.audio.LiveAudioEngine
+import com.zoni.jarvis.assistant.audio.ResponseSpeedPreset
+import com.zoni.jarvis.assistant.audio.SpeechGateSource
+import com.zoni.jarvis.assistant.audio.SpeechGateState
+import com.zoni.jarvis.assistant.audio.estimatePcm16Base64DurationMs
 import com.zoni.jarvis.assistant.data.ZoniUserSettings
 import com.zoni.jarvis.assistant.domain.ActionType
 import com.zoni.jarvis.assistant.domain.AssistantState
@@ -83,6 +89,22 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _uiState = MutableStateFlow(ZoniUiState())
     val uiState: StateFlow<ZoniUiState> = _uiState.asStateFlow()
 
+    private val speechGate: AssistantSpeechGate = AssistantSpeechGate(
+        initialConfig = AssistantSpeechGateConfig(),
+        onMicPausedForSpeech = {
+            liveClient.sendAudioStreamEnd()
+        },
+        onMicReopened = {
+            audioEngine.setAssistantSpeaking(false)
+            audioEngine.resetEndOfSpeechDetector()
+            _uiState.update {
+                it.copy(
+                    assistantState = if (it.isLiveActive) AssistantState.LISTENING else AssistantState.IDLE
+                )
+            }
+        }
+    )
+
     private val audioEngine = LiveAudioEngine(
         context = app,
         onAmplitudeChanged = { amp ->
@@ -92,7 +114,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             if (_uiState.value.isLiveActive) {
                 stopLiveVoice()
             }
-        }
+        },
+        speechGate = speechGate
     )
 
     private val liveClient = ZoniLiveSessionClient { event ->
@@ -153,6 +176,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             preferences.settingsFlow.collect { userSettings ->
                 audioEngine.isVoiceMuted = userSettings.voiceMuted
+                speechGate.updateConfig(
+                    halfDuplexEnabled = userSettings.halfDuplexEnabled,
+                    responseSpeed = ResponseSpeedPreset.fromId(userSettings.responseSpeed),
+                    settleDurationMs = userSettings.echoSettleMs.toLong()
+                )
                 _uiState.update { state ->
                     val updatedWelcome = if (!initializedConnection) {
                         "নমস্কার ${userSettings.selectedAffectionName}! Zoni AI কোর পুরোপুরি সক্রিয় আছে। আমার সাথে মন খুলে কথা বলুন ❤️"
@@ -176,7 +204,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             mode = userSettings.activeMode,
                             affectionName = userSettings.selectedAffectionName,
                             voice = userSettings.selectedVoice,
-                            language = userSettings.activeLanguage
+                            language = userSettings.activeLanguage,
+                            strictAnswerMode = userSettings.strictAnswerMode,
+                            silenceDurationMs = ResponseSpeedPreset.fromId(userSettings.responseSpeed).silenceDurationMs
                         )
                     } else {
                         _uiState.update {
@@ -187,6 +217,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         }
                     }
                 }
+            }
+        }
+
+        // Advance AssistantSpeechGate settle & watchdog timers reliably every 100ms
+        viewModelScope.launch {
+            while (isActive) {
+                if (_uiState.value.isLiveActive || speechGate.getState() != SpeechGateState.IDLE) {
+                    speechGate.evaluateTimers()
+                }
+                delay(100L)
             }
         }
 
@@ -237,6 +277,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private fun handleLiveEvent(event: LiveServerEvent) {
         when (event) {
             is LiveServerEvent.StatusChanged -> {
+                if (event.status == WsConnectionStatus.ERROR || event.status == WsConnectionStatus.DISCONNECTED) {
+                    speechGate.onSocketDisconnected()
+                }
                 val droppedWhileLive = (event.status == WsConnectionStatus.ERROR || event.status == WsConnectionStatus.DISCONNECTED) &&
                     (_uiState.value.isLiveActive || pendingVoiceStart)
                 if (droppedWhileLive) {
@@ -368,22 +411,39 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 }
             }
             is LiveServerEvent.AudioChunk -> {
-                if (!recordedFirstAudioForTurn) {
+                val isFirstChunk = !recordedFirstAudioForTurn
+                if (isFirstChunk) {
                     recordedFirstAudioForTurn = true
-                    voiceLatencyTracker.markStageEnd(VoicePipelineStage.FIRST_AUDIBLE_TTS)
-                    voiceLatencyTracker.markStageEnd(VoicePipelineStage.VOICE_RESPONSE)
+                    voiceLatencyTracker.markStageEnd(VoicePipelineStage.NETWORK_TO_FIRST_BYTE)
+                    voiceLatencyTracker.markStageStart(VoicePipelineStage.PLAYBACK_START)
                 }
+                val chunkDurationMs = estimatePcm16Base64DurationMs(
+                    event.base64Pcm24k,
+                    LiveAudioEngine.OUTPUT_SAMPLE_RATE
+                )
                 val st = _uiState.value
                 if (!st.settings.voiceMuted && (st.isLiveActive || st.settings.voiceAutoPlay)) {
+                    speechGate.onAssistantAudioChunk(chunkDurationMs, SpeechGateSource.GEMINI_LIVE)
                     audioEngine.setAssistantSpeaking(true)
                     _uiState.update { it.copy(assistantState = AssistantState.SPEAKING) }
                     audioEngine.playPcm24kBase64(event.base64Pcm24k)
+                } else {
+                    speechGate.onAssistantAudioChunk(chunkDurationMs, SpeechGateSource.GEMINI_LIVE)
+                }
+                if (isFirstChunk) {
+                    voiceLatencyTracker.markStageEnd(VoicePipelineStage.PLAYBACK_START)
+                    voiceLatencyTracker.markStageEnd(VoicePipelineStage.EOS_TO_FIRST_AUDIO)
+                    voiceLatencyTracker.markStageEnd(VoicePipelineStage.FIRST_AUDIBLE_TTS)
+                    voiceLatencyTracker.markStageEnd(VoicePipelineStage.VOICE_RESPONSE)
                 }
             }
             is LiveServerEvent.OutputTranscript -> {
                 if (!recordedFirstTokenForTurn && event.text.isNotBlank()) {
                     recordedFirstTokenForTurn = true
                     voiceLatencyTracker.markStageEnd(VoicePipelineStage.GEMINI_FIRST_TOKEN)
+                }
+                if (_uiState.value.isLiveActive && event.text.isNotBlank()) {
+                    speechGate.onAssistantOutputStarted(SpeechGateSource.GEMINI_LIVE, 0L)
                 }
                 val (cleanText, action) = MobileAssistantEngine.extractActionTagFromText(event.text)
                 if (action != null) {
@@ -417,14 +477,19 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 audioEngine.setAssistantSpeaking(false)
                 audioEngine.stopAllPlayback()
                 audioEngine.resetEndOfSpeechDetector()
+                speechGate.onPhysicalInterrupt("ws_interrupted")
                 currentAssistantTurnId = event.turnId + 1
                 _uiState.update {
                     it.copy(assistantState = if (it.isLiveActive) AssistantState.LISTENING else AssistantState.IDLE)
                 }
             }
             is LiveServerEvent.TurnComplete -> {
-                audioEngine.setAssistantSpeaking(false)
-                audioEngine.resetEndOfSpeechDetector()
+                // Do NOT treat turnComplete as finished speaking — move SPEAKING -> DRAINING
+                // and wait for real AudioTrack playbackHeadPosition drain before SETTLING -> IDLE.
+                speechGate.onServerTurnComplete()
+                audioEngine.notifyTurnCompleteWhenDrained {
+                    speechGate.onPlaybackDrained()
+                }
                 val finalizedTurnId = event.turnId
                 val userMsgId = "live-user-speech-$finalizedTurnId"
                 val assistantMsgId = "live-assistant-turn-$finalizedTurnId"
@@ -465,7 +530,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 _uiState.update {
                     it.copy(
                         affectionLevel = (it.affectionLevel + 1).coerceAtMost(100),
-                        assistantState = if (it.isLiveActive) AssistantState.LISTENING else AssistantState.IDLE
+                        assistantState = if (speechGate.getState() == SpeechGateState.IDLE) {
+                            if (it.isLiveActive) AssistantState.LISTENING else AssistantState.IDLE
+                        } else {
+                            it.assistantState
+                        }
                     )
                 }
             }
@@ -503,10 +572,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
             return false
         }
+        audioEngine.warmUpOutput()
+        speechGate.resetFrameCounters()
         val started = audioEngine.startMicrophoneCapture(
             onSpeechEnded = {
                 recordedFirstAudioForTurn = false
                 recordedFirstTokenForTurn = false
+                voiceLatencyTracker.markStageStart(VoicePipelineStage.EOS_TO_FIRST_AUDIO)
+                voiceLatencyTracker.markStageStart(VoicePipelineStage.NETWORK_TO_FIRST_BYTE)
                 voiceLatencyTracker.markStageStart(VoicePipelineStage.GEMINI_FIRST_TOKEN)
                 voiceLatencyTracker.markStageStart(VoicePipelineStage.FIRST_AUDIBLE_TTS)
                 voiceLatencyTracker.markStageStart(VoicePipelineStage.VOICE_RESPONSE)
@@ -609,13 +682,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             affectionName = s.selectedAffectionName,
             voice = s.selectedVoice,
             language = s.activeLanguage,
-            forceReconnect = _uiState.value.wsStatus == WsConnectionStatus.ERROR
+            forceReconnect = _uiState.value.wsStatus == WsConnectionStatus.ERROR,
+            strictAnswerMode = s.strictAnswerMode,
+            silenceDurationMs = ResponseSpeedPreset.fromId(s.responseSpeed).silenceDurationMs
         )
         return true
     }
 
     fun stopLiveVoice() {
         pendingVoiceStart = false
+        speechGate.onSocketDisconnected()
         audioEngine.stopMicrophoneCapture()
         if (preferences.isWakeWordEnabledSync() && preferences.isBackgroundListeningEnabledSync()) {
             ZoniForegroundService.resumeWakeWordAfterConversation(app)
@@ -638,6 +714,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun interruptSpeech() {
         audioEngine.stopAllPlayback()
+        speechGate.onPhysicalInterrupt("hud_stop_button")
         liveClient.sendInterrupt()
         _uiState.update {
             it.copy(assistantState = if (it.isLiveActive) AssistantState.LISTENING else AssistantState.IDLE)

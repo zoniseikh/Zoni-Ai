@@ -275,7 +275,7 @@ class BackgroundVoiceAssistantTest {
         assertEquals(7000L, BackgroundCommandPolicy.COMMAND_NO_SPEECH_TIMEOUT_MS)
 
         // Localized wake greeting strings match exact Bengali / English / Hindi specs
-        assertEquals("হ্যাঁ বলো", BackgroundCommandPolicy.localizedWakeGreetingText("bn-BD"))
+        assertEquals("হ্যাঁ বলো, শুনছি।", BackgroundCommandPolicy.localizedWakeGreetingText("bn-BD"))
         assertEquals("Yes, tell me", BackgroundCommandPolicy.localizedWakeGreetingText("en-US"))
         assertEquals("हाँ, बताइए", BackgroundCommandPolicy.localizedWakeGreetingText("hi-IN"))
 

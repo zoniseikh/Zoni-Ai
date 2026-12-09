@@ -1479,6 +1479,8 @@ export function buildDirectLiveSetupMessage(options: {
   resumptionHandle?: string;
   includeTools?: boolean;
   includeFastVad?: boolean;
+  silenceDurationMs?: number;
+  prefixPaddingMs?: number;
 }): Record<string, any> {
   const rawModel = (options.model || DIRECT_LIVE_MODEL_CANDIDATES[0]).trim();
   const qualifiedModel = rawModel.startsWith('models/') ? rawModel : `models/${rawModel}`;
@@ -1506,13 +1508,23 @@ export function buildDirectLiveSetupMessage(options: {
   };
 
   if (options.includeFastVad !== false) {
+    const rawSilence =
+      typeof options.silenceDurationMs === 'number' && Number.isFinite(options.silenceDurationMs)
+        ? Math.round(options.silenceDurationMs)
+        : 300;
+    const safeSilenceMs = Math.max(200, Math.min(1200, rawSilence));
+    const rawPrefix =
+      typeof options.prefixPaddingMs === 'number' && Number.isFinite(options.prefixPaddingMs)
+        ? Math.round(options.prefixPaddingMs)
+        : 100;
+    const safePrefixMs = Math.max(40, Math.min(300, rawPrefix));
     setup.realtimeInputConfig = {
       automaticActivityDetection: {
         disabled: false,
         startOfSpeechSensitivity: 'START_SENSITIVITY_HIGH',
         endOfSpeechSensitivity: 'END_SENSITIVITY_HIGH',
-        prefixPaddingMs: 120,
-        silenceDurationMs: 320,
+        prefixPaddingMs: safePrefixMs,
+        silenceDurationMs: safeSilenceMs,
       },
     };
   }

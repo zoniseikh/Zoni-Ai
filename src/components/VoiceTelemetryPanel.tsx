@@ -2,12 +2,16 @@ import React from 'react';
 import { SystemVitals } from '../types';
 import { playProceduralSfx } from '../utils/audio';
 import { Mic2, Radio, Sparkles, MessageCircleHeart, Terminal, Zap, Clock } from 'lucide-react';
+import type { AssistantSpeechGateDiagnostics } from '../utils/assistantSpeechGate';
+import type { VoiceLatencySummary } from '../utils/voiceLatency';
 
 interface VoiceTelemetryPanelProps {
   vitals: SystemVitals;
   onSelectVoice: (voice: string) => void;
   onTriggerPrompt: (promptText: string) => void;
   isLiveActive: boolean;
+  speechGateDiagnostics?: AssistantSpeechGateDiagnostics | null;
+  voiceLatencySummary?: VoiceLatencySummary | null;
 }
 
 export const VoiceTelemetryPanel: React.FC<VoiceTelemetryPanelProps> = ({
@@ -15,6 +19,8 @@ export const VoiceTelemetryPanel: React.FC<VoiceTelemetryPanelProps> = ({
   onSelectVoice,
   onTriggerPrompt,
   isLiveActive,
+  speechGateDiagnostics = null,
+  voiceLatencySummary = null,
 }) => {
   const voices = [
     { id: 'Kore', label: 'Kore (Sweet & Warm GF)', desc: 'Lovable, affectionate, natural girlfriend tone' },
@@ -124,9 +130,31 @@ export const VoiceTelemetryPanel: React.FC<VoiceTelemetryPanelProps> = ({
           <span className="text-pink-300">16kHz PCM ⇄ 24kHz PCM</span>
         </div>
         <div className="flex items-center justify-between">
-          <span className="text-slate-400">DUPLEX STATUS:</span>
+          <span className="text-slate-400">DUPLEX MODE:</span>
           <span className={isLiveActive ? 'text-emerald-400 font-bold' : 'text-amber-400'}>
-            {isLiveActive ? 'STREAMING' : 'READY / PUSH-TO-TALK'}
+            {speechGateDiagnostics?.halfDuplexEnabled === false
+              ? isLiveActive
+                ? 'FULL-DUPLEX LIVE'
+                : 'FULL-DUPLEX READY'
+              : isLiveActive
+              ? `HALF-DUPLEX // ${speechGateDiagnostics?.state ?? 'IDLE'}`
+              : 'HALF-DUPLEX READY'}
+          </span>
+        </div>
+        {speechGateDiagnostics && (
+          <div className="flex items-center justify-between">
+            <span className="text-slate-400">MIC FRAMES:</span>
+            <span className="text-cyan-200">
+              {speechGateDiagnostics.sentFrames} sent / {speechGateDiagnostics.droppedFramesWhileSpeaking} gated
+            </span>
+          </div>
+        )}
+        <div className="flex items-center justify-between">
+          <span className="text-slate-400">EOS → AUDIO:</span>
+          <span className="text-cyan-300">
+            {(voiceLatencySummary?.eosToFirstAudioSampleCount ?? 0) > 0
+              ? `p50 ${Math.round(voiceLatencySummary!.medianEosToFirstAudioMs)}ms · p95 ${Math.round(voiceLatencySummary!.p95EosToFirstAudioMs)}ms`
+              : 'No turns measured yet'}
           </span>
         </div>
       </div>

@@ -19,7 +19,7 @@ import {
   saveNativeScreenshotToGallery,
   shareNativeScreenshot,
 } from '../utils/androidBridge';
-import { buildApiUrl, getGeminiApiKeyForRequest } from '../utils/apiConfig';
+import { buildApiUrl, buildBackendAuthHeaders, getGeminiApiKeyForRequest } from '../utils/apiConfig';
 
 interface ScreenshotModalProps {
   isOpen: boolean;
@@ -245,7 +245,9 @@ export const ScreenshotModal: React.FC<ScreenshotModalProps> = ({
 
     try {
       const byokKey = getGeminiApiKeyForRequest();
-      const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+      const headers: Record<string, string> = buildBackendAuthHeaders({
+        'Content-Type': 'application/json',
+      });
       if (byokKey) headers['x-gemini-api-key'] = byokKey;
 
       const resp = await fetch(buildApiUrl('/api/screen/analyze'), {

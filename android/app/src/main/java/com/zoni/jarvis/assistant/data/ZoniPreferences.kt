@@ -6,6 +6,7 @@ import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
+import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import com.zoni.jarvis.assistant.domain.CompanionMode
@@ -31,7 +32,10 @@ data class ZoniUserSettings(
     val wakePhrase: String = com.zoni.jarvis.assistant.wakeword.WakeWordConfig.DEFAULT_WAKE_PHRASE,
     val strictAnswerMode: Boolean = true,
     val volumeButtonGestureEnabled: Boolean = true,
-    val volumeButtonGestureType: String = ZoniPreferences.DEFAULT_VOLUME_GESTURE_TYPE
+    val volumeButtonGestureType: String = ZoniPreferences.DEFAULT_VOLUME_GESTURE_TYPE,
+    val halfDuplexEnabled: Boolean = true,
+    val responseSpeed: String = ZoniPreferences.DEFAULT_RESPONSE_SPEED,
+    val echoSettleMs: Int = ZoniPreferences.DEFAULT_ECHO_SETTLE_MS
 )
 
 class ZoniPreferences(private val context: Context) {
@@ -52,6 +56,9 @@ class ZoniPreferences(private val context: Context) {
         val STRICT_ANSWER_MODE = booleanPreferencesKey("zoni_strict_answer_mode")
         val VOLUME_GESTURE_ENABLED = booleanPreferencesKey("zoni_volume_gesture_enabled")
         val VOLUME_GESTURE_TYPE = stringPreferencesKey("zoni_volume_gesture_type")
+        val HALF_DUPLEX_ENABLED = booleanPreferencesKey("zoni_half_duplex_enabled")
+        val RESPONSE_SPEED = stringPreferencesKey("zoni_response_speed")
+        val ECHO_SETTLE_MS = intPreferencesKey("zoni_echo_settle_ms")
     }
 
     private val syncPrefs: SharedPreferences by lazy {
@@ -78,7 +85,10 @@ class ZoniPreferences(private val context: Context) {
             wakePhrase = prefs[Keys.WAKE_PHRASE]?.takeIf { it.isNotBlank() } ?: getWakePhraseSync(),
             strictAnswerMode = prefs[Keys.STRICT_ANSWER_MODE] ?: isStrictAnswerModeSync(),
             volumeButtonGestureEnabled = prefs[Keys.VOLUME_GESTURE_ENABLED] ?: isVolumeButtonGestureEnabledSync(),
-            volumeButtonGestureType = prefs[Keys.VOLUME_GESTURE_TYPE]?.takeIf { it.isNotBlank() } ?: getVolumeButtonGestureTypeSync()
+            volumeButtonGestureType = prefs[Keys.VOLUME_GESTURE_TYPE]?.takeIf { it.isNotBlank() } ?: getVolumeButtonGestureTypeSync(),
+            halfDuplexEnabled = prefs[Keys.HALF_DUPLEX_ENABLED] ?: isHalfDuplexEnabledSync(),
+            responseSpeed = prefs[Keys.RESPONSE_SPEED]?.takeIf { it.isNotBlank() } ?: getResponseSpeedSync(),
+            echoSettleMs = (prefs[Keys.ECHO_SETTLE_MS] ?: getEchoSettleMsSync()).coerceIn(150, 400)
         )
     }
 
@@ -195,6 +205,37 @@ class ZoniPreferences(private val context: Context) {
         return syncPrefs.edit().putString(SYNC_VOLUME_GESTURE_TYPE, normalized).commit()
     }
 
+    fun isHalfDuplexEnabledSync(): Boolean = syncPrefs.getBoolean(SYNC_HALF_DUPLEX_ENABLED, true)
+
+    fun setHalfDuplexEnabledSync(enabled: Boolean): Boolean {
+        return syncPrefs.edit().putBoolean(SYNC_HALF_DUPLEX_ENABLED, enabled).commit()
+    }
+
+    fun getResponseSpeedSync(): String {
+        val raw = syncPrefs.getString(SYNC_RESPONSE_SPEED, DEFAULT_RESPONSE_SPEED)
+            ?.trim()?.lowercase()
+        return when (raw) {
+            "fast", "balanced", "careful" -> raw
+            else -> DEFAULT_RESPONSE_SPEED
+        }
+    }
+
+    fun setResponseSpeedSync(speed: String): Boolean {
+        val normalized = when (speed.trim().lowercase()) {
+            "fast", "balanced", "careful" -> speed.trim().lowercase()
+            else -> DEFAULT_RESPONSE_SPEED
+        }
+        return syncPrefs.edit().putString(SYNC_RESPONSE_SPEED, normalized).commit()
+    }
+
+    fun getEchoSettleMsSync(): Int {
+        return syncPrefs.getInt(SYNC_ECHO_SETTLE_MS, DEFAULT_ECHO_SETTLE_MS).coerceIn(150, 400)
+    }
+
+    fun setEchoSettleMsSync(ms: Int): Boolean {
+        return syncPrefs.edit().putInt(SYNC_ECHO_SETTLE_MS, ms.coerceIn(150, 400)).commit()
+    }
+
     fun getUserSettingsSync(): ZoniUserSettings {
         return ZoniUserSettings(
             selectedAffectionName = syncPrefs.getString(SYNC_AFFECTION_NAME, "Boss")
@@ -208,7 +249,10 @@ class ZoniPreferences(private val context: Context) {
             wakePhrase = getWakePhraseSync(),
             strictAnswerMode = isStrictAnswerModeSync(),
             volumeButtonGestureEnabled = isVolumeButtonGestureEnabledSync(),
-            volumeButtonGestureType = getVolumeButtonGestureTypeSync()
+            volumeButtonGestureType = getVolumeButtonGestureTypeSync(),
+            halfDuplexEnabled = isHalfDuplexEnabledSync(),
+            responseSpeed = getResponseSpeedSync(),
+            echoSettleMs = getEchoSettleMsSync()
         )
     }
 
@@ -218,7 +262,10 @@ class ZoniPreferences(private val context: Context) {
         modeId: String? = null,
         voiceId: String? = null,
         voiceMuted: Boolean? = null,
-        strictAnswerMode: Boolean? = null
+        strictAnswerMode: Boolean? = null,
+        halfDuplexEnabled: Boolean? = null,
+        responseSpeed: String? = null,
+        echoSettleMs: Int? = null
     ) {
         val editor = syncPrefs.edit()
         affectionName?.trim()?.takeIf { it.isNotEmpty() }?.let { editor.putString(SYNC_AFFECTION_NAME, it) }
@@ -227,6 +274,11 @@ class ZoniPreferences(private val context: Context) {
         voiceId?.trim()?.takeIf { it.isNotEmpty() }?.let { editor.putString(SYNC_SELECTED_VOICE, it) }
         voiceMuted?.let { editor.putBoolean(SYNC_VOICE_MUTED, it) }
         strictAnswerMode?.let { editor.putBoolean(SYNC_STRICT_ANSWER_MODE, it) }
+        halfDuplexEnabled?.let { editor.putBoolean(SYNC_HALF_DUPLEX_ENABLED, it) }
+        responseSpeed?.trim()?.lowercase()?.takeIf { it in setOf("fast", "balanced", "careful") }?.let {
+            editor.putString(SYNC_RESPONSE_SPEED, it)
+        }
+        echoSettleMs?.let { editor.putInt(SYNC_ECHO_SETTLE_MS, it.coerceIn(150, 400)) }
         editor.apply()
     }
 
@@ -313,5 +365,10 @@ class ZoniPreferences(private val context: Context) {
         private const val SYNC_VOLUME_GESTURE_ENABLED = "zoni_sync_volume_gesture_enabled"
         private const val SYNC_VOLUME_GESTURE_TYPE = "zoni_sync_volume_gesture_type"
         const val DEFAULT_VOLUME_GESTURE_TYPE = "double_volume_up"
+        private const val SYNC_HALF_DUPLEX_ENABLED = "zoni_sync_half_duplex_enabled"
+        private const val SYNC_RESPONSE_SPEED = "zoni_sync_response_speed"
+        private const val SYNC_ECHO_SETTLE_MS = "zoni_sync_echo_settle_ms"
+        const val DEFAULT_RESPONSE_SPEED = "balanced"
+        const val DEFAULT_ECHO_SETTLE_MS = 250
     }
 }

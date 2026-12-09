@@ -66,6 +66,7 @@ class DeviceActionExecutor(private val context: Context) {
     private val contactCallManager = ContactCallManager(context)
     private val appLauncher = AppLauncher(context)
     private val flashlightController = FlashlightController(context)
+    private val smartSocketManager = com.zoni.jarvis.assistant.iot.SmartSocketManager(context)
     private val keyManager: SecureKeyManager by lazy { SecureKeyManager(context.applicationContext) }
     private val simCallManager: com.zoni.jarvis.assistant.calling.SimCallManager by lazy {
         com.zoni.jarvis.assistant.calling.SimCallManager(
@@ -927,6 +928,68 @@ class DeviceActionExecutor(private val context: Context) {
                         )
                     }
                 }
+            }
+
+            AllowedActionType.SMART_SOCKET_CONTROL -> {
+                val action = (args["action"] ?: "").trim().lowercase()
+                val target = (args["target"] ?: "").trim()
+                val room = (args["room"] ?: "").trim()
+                val allDevices = args["all_devices"].equals("true", ignoreCase = true) ||
+                    args["allDevices"].equals("true", ignoreCase = true)
+                val outcome = smartSocketManager.controlSocketsBlocking(
+                    action = action,
+                    target = target,
+                    room = room,
+                    allDevices = allDevices
+                )
+                TypedActionResult(
+                    actionId = request.actionId,
+                    actionType = request.actionType.toolName,
+                    success = outcome.success,
+                    verified = outcome.verified,
+                    status = outcome.status,
+                    message = outcome.message,
+                    failureReason = if (outcome.success) null else outcome.status,
+                    data = outcome.data,
+                    target = room.ifBlank { target }
+                )
+            }
+
+            AllowedActionType.SMART_SOCKET_STATUS -> {
+                val target = (args["target"] ?: "").trim()
+                val room = (args["room"] ?: "").trim()
+                val allDevices = args["all_devices"].equals("true", ignoreCase = true) ||
+                    (target.isBlank() && room.isBlank())
+                val outcome = smartSocketManager.getStatusBlocking(
+                    target = target,
+                    room = room,
+                    allDevices = allDevices
+                )
+                TypedActionResult(
+                    actionId = request.actionId,
+                    actionType = request.actionType.toolName,
+                    success = outcome.success,
+                    verified = outcome.verified,
+                    status = outcome.status,
+                    message = outcome.message,
+                    failureReason = if (outcome.success) null else outcome.status,
+                    data = outcome.data,
+                    target = room.ifBlank { target }
+                )
+            }
+
+            AllowedActionType.SMART_SOCKET_DISCOVER -> {
+                val outcome = smartSocketManager.discoverDevicesBlocking()
+                TypedActionResult(
+                    actionId = request.actionId,
+                    actionType = request.actionType.toolName,
+                    success = outcome.success,
+                    verified = outcome.verified,
+                    status = outcome.status,
+                    message = outcome.message,
+                    failureReason = if (outcome.success) null else outcome.status,
+                    data = outcome.data
+                )
             }
         }
     }

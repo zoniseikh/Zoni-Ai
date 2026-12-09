@@ -1,5 +1,8 @@
 package com.zoni.jarvis.assistant.network
 
+import com.zoni.jarvis.assistant.audio.AssistantSpeechGateConfig
+import com.zoni.jarvis.assistant.audio.AudioStreamEndGuard
+import com.zoni.jarvis.assistant.audio.ResponseSpeedPreset
 import com.zoni.jarvis.assistant.data.SecureKeyManager
 import com.zoni.jarvis.assistant.domain.CompanionMode
 import com.zoni.jarvis.assistant.domain.MobileAssistantEngine
@@ -116,7 +119,8 @@ class ZoniLiveSessionClient(
                 voice = lastVoice,
                 language = lastLanguage,
                 forceReconnect = false,
-                strictAnswerMode = lastStrictAnswerMode
+                strictAnswerMode = lastStrictAnswerMode,
+                silenceDurationMs = lastSilenceDurationMs
             )
         }
     }
@@ -133,9 +137,11 @@ class ZoniLiveSessionClient(
     private var lastVoice: VoiceProfile = VoiceProfile.KORE
     private var lastLanguage: SupportedLanguage = SupportedLanguage.BENGALI
     private var lastStrictAnswerMode: Boolean = true
+    private var lastSilenceDurationMs: Int = 300
 
     private val outgoingQueue = ConcurrentLinkedQueue<QueuedTextMessage>()
     private val recentDispatchedIds = java.util.concurrent.ConcurrentHashMap<String, Long>()
+    private val audioStreamEndGuard = AudioStreamEndGuard()
 
     fun connect(
         apiKey: String,
@@ -144,7 +150,8 @@ class ZoniLiveSessionClient(
         voice: VoiceProfile,
         language: SupportedLanguage,
         forceReconnect: Boolean = false,
-        strictAnswerMode: Boolean = true
+        strictAnswerMode: Boolean = true,
+        silenceDurationMs: Int = lastSilenceDurationMs
     ) {
         val cleanKey = apiKey.trim()
         val validation = SecureKeyManager.validateApiKeyFormat(cleanKey)
@@ -176,6 +183,7 @@ class ZoniLiveSessionClient(
         lastVoice = voice
         lastLanguage = language
         lastStrictAnswerMode = strictAnswerMode
+        lastSilenceDurationMs = ResponseSpeedPreset.clampSilenceDurationMs(silenceDurationMs)
 
         if (!forceReconnect && !keyChanged && ((webSocket != null && isSessionReady) || isConnecting)) return
 
@@ -210,7 +218,9 @@ class ZoniLiveSessionClient(
                     language = lastLanguage,
                     resumptionHandle = resumptionHandle,
                     includeFastVad = useFastVadConfig,
-                    strictAnswerMode = lastStrictAnswerMode
+                    strictAnswerMode = lastStrictAnswerMode,
+                    silenceDurationMs = lastSilenceDurationMs,
+                    prefixPaddingMs = AssistantSpeechGateConfig.DEFAULT_PREFIX_PADDING_MS
                 )
                 ws.send(setupPayload)
             }
@@ -262,7 +272,7 @@ class ZoniLiveSessionClient(
                 val wasReadyBeforeClose = isSessionReady
                 isConnecting = false
                 isSessionReady = false
-                hasPendingSpeechAudio = false
+                audioStreamEndGuard.resetTurn()
                 healthyResetJob?.cancel()
                 webSocket = null
 
@@ -365,7 +375,9 @@ class ZoniLiveSessionClient(
                     affectionName = lastAffectionName,
                     voice = lastVoice,
                     language = lastLanguage,
-                    forceReconnect = isGracefulRotation
+                    forceReconnect = isGracefulRotation,
+                    strictAnswerMode = lastStrictAnswerMode,
+                    silenceDurationMs = lastSilenceDurationMs
                 )
             }
         }
@@ -442,6 +454,7 @@ class ZoniLiveSessionClient(
                 }
 
                 if (sc.optBoolean("turnComplete", false)) {
+                    audioStreamEndGuard.resetTurn()
                     onEvent(LiveServerEvent.TurnComplete(activeTurnId))
                     activeTurnId += 1
                 }
@@ -451,9 +464,6 @@ class ZoniLiveSessionClient(
         }
     }
 
-    @Volatile
-    private var hasPendingSpeechAudio: Boolean = false
-
     fun sendAudioChunk(base64Pcm16k: String) {
         if (!isSessionReady || base64Pcm16k.isBlank()) return
         val ws = webSocket ?: return
@@ -461,14 +471,14 @@ class ZoniLiveSessionClient(
         if (NetworkQualityPolicy.shouldDropAudioChunkForBackpressure(ws.queueSize(), networkQuality)) {
             return
         }
-        hasPendingSpeechAudio = true
+        audioStreamEndGuard.onSpeechFrameSent()
         ws.send(buildDirectAudioPayload(base64Pcm16k))
     }
 
-    fun sendAudioStreamEnd() {
-        if (!isSessionReady || !hasPendingSpeechAudio) return
-        hasPendingSpeechAudio = false
-        webSocket?.send(buildDirectAudioStreamEndPayload())
+    fun sendAudioStreamEnd(): Boolean {
+        if (!isSessionReady) return false
+        if (!audioStreamEndGuard.tryConsumeAudioStreamEnd()) return false
+        return webSocket?.send(buildDirectAudioStreamEndPayload()) == true
     }
 
     fun sendClientText(text: String, clientMsgId: String = "msg-${System.currentTimeMillis()}") {
@@ -506,6 +516,7 @@ class ZoniLiveSessionClient(
     }
 
     fun sendInterrupt() {
+        audioStreamEndGuard.resetTurn()
         val payload = JSONObject()
             .put(
                 "clientContent",
@@ -552,6 +563,7 @@ class ZoniLiveSessionClient(
         isClosedManually = true
         isConnecting = false
         isRotatingSession = false
+        audioStreamEndGuard.resetTurn()
         reconnectJob?.cancel()
         healthyResetJob?.cancel()
         isSessionReady = false
@@ -596,8 +608,12 @@ class ZoniLiveSessionClient(
             language: SupportedLanguage,
             resumptionHandle: String? = null,
             includeFastVad: Boolean = true,
-            strictAnswerMode: Boolean = true
+            strictAnswerMode: Boolean = true,
+            silenceDurationMs: Int = 300,
+            prefixPaddingMs: Int = AssistantSpeechGateConfig.DEFAULT_PREFIX_PADDING_MS
         ): String {
+            val safeSilenceMs = ResponseSpeedPreset.clampSilenceDurationMs(silenceDurationMs)
+            val safePrefixMs = prefixPaddingMs.coerceIn(40, 300)
             val normalizedModel = if (model.startsWith("models/")) model else "models/$model"
             val strictRule = if (strictAnswerMode) {
                 " STRICT ANSWER MODE (ON): Answer ONLY what the user asked — direct, exact, and concise (1-2 short sentences unless the user explicitly asks for details, explanation, or step-by-step). Do NOT add unsolicited extra suggestions, filler, or off-topic commentary."
@@ -647,8 +663,8 @@ class ZoniLiveSessionClient(
                             .put("disabled", false)
                             .put("startOfSpeechSensitivity", "START_SENSITIVITY_HIGH")
                             .put("endOfSpeechSensitivity", "END_SENSITIVITY_HIGH")
-                            .put("prefixPaddingMs", 120)
-                            .put("silenceDurationMs", 320)
+                            .put("prefixPaddingMs", safePrefixMs)
+                            .put("silenceDurationMs", safeSilenceMs)
                     )
                 )
             }

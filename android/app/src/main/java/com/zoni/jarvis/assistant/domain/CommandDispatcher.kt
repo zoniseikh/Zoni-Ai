@@ -72,7 +72,26 @@ class CommandDispatcher {
             return callCtrl
         }
 
-        // 1. Flashlight On/Off
+        // 0c. External Smart Light Socket / IoT commands (strictly separated from phone hardware flashlight)
+        val smartSocketIntent = com.zoni.jarvis.assistant.iot.SmartSocketCommandParser.parse(cleaned)
+        if (smartSocketIntent != null) {
+            return when (smartSocketIntent.toolName) {
+                "smart_socket_control" -> VoiceCommand.ControlSmartSocket(
+                    action = smartSocketIntent.action,
+                    target = smartSocketIntent.target,
+                    room = smartSocketIntent.room,
+                    allDevices = smartSocketIntent.allDevices
+                )
+                "smart_socket_status" -> VoiceCommand.QuerySmartSocketStatus(
+                    target = smartSocketIntent.target,
+                    room = smartSocketIntent.room,
+                    allDevices = smartSocketIntent.allDevices
+                )
+                else -> VoiceCommand.DiscoverSmartSockets
+            }
+        }
+
+        // 1. Phone Hardware Flashlight On/Off (FlashlightController only)
         if (isFlashlightOnCommand(lower)) {
             return VoiceCommand.ToggleFlashlight(enable = true)
         }

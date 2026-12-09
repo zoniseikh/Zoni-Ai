@@ -20,6 +20,9 @@ enum class VoicePipelineStage(val key: String) {
     ACCESSIBILITY_INTERACTION("accessibility_interaction"),
     ACTION_EXECUTION("action_execution"),
     GEMINI_FIRST_TOKEN("gemini_first_token"),
+    NETWORK_TO_FIRST_BYTE("network_to_first_byte"),
+    PLAYBACK_START("playback_start"),
+    EOS_TO_FIRST_AUDIO("eos_to_first_audio"),
     FIRST_AUDIBLE_TTS("first_audible_tts"),
     VOICE_RESPONSE("voice_response")
 }
@@ -122,25 +125,71 @@ class VoiceLatencyTracker(
     fun getRecentTurns(): List<VoicePipelineTurnMetrics> = recentTurns.toList()
 
     @Synchronized
+    fun getMedianEndToEndMs(): Double =
+        computePercentile(recentTurns.map { it.totalEndToEndMs }, 50.0)
+
+    @Synchronized
+    fun getP95EndToEndMs(): Double =
+        computePercentile(recentTurns.map { it.totalEndToEndMs }, 95.0)
+
+    @Synchronized
+    fun getMedianEosToFirstAudioMs(): Double =
+        computePercentile(
+            recentTurns.mapNotNull { it.stageDurationsMs[VoicePipelineStage.EOS_TO_FIRST_AUDIO.key] },
+            50.0
+        )
+
+    @Synchronized
+    fun getP95EosToFirstAudioMs(): Double =
+        computePercentile(
+            recentTurns.mapNotNull { it.stageDurationsMs[VoicePipelineStage.EOS_TO_FIRST_AUDIO.key] },
+            95.0
+        )
+
+    @Synchronized
     fun getSummaryJson(): String {
         val last = recentTurns.lastOrNull()
         val avgStages = JSONObject()
+        val medianStages = JSONObject()
+        val p95Stages = JSONObject()
         for (stage in VoicePipelineStage.entries) {
             val vals = recentTurns.mapNotNull { it.stageDurationsMs[stage.key] }
             if (vals.isNotEmpty()) {
                 avgStages.put(stage.key, vals.average())
+                medianStages.put(stage.key, computePercentile(vals, 50.0))
+                p95Stages.put(stage.key, computePercentile(vals, 95.0))
             }
         }
-        val avgTotal = if (recentTurns.isNotEmpty()) {
-            recentTurns.map { it.totalEndToEndMs }.average()
-        } else {
-            0.0
-        }
+        val totals = recentTurns.map { it.totalEndToEndMs }
+        val avgTotal = if (totals.isNotEmpty()) totals.average() else 0.0
+        val eosVals = recentTurns.mapNotNull { it.stageDurationsMs[VoicePipelineStage.EOS_TO_FIRST_AUDIO.key] }
         return JSONObject()
             .put("sampleCount", recentTurns.size)
             .put("averageEndToEndMs", avgTotal)
+            .put("medianEndToEndMs", computePercentile(totals, 50.0))
+            .put("p95EndToEndMs", computePercentile(totals, 95.0))
+            .put("eosToFirstAudioSampleCount", eosVals.size)
+            .put("medianEosToFirstAudioMs", computePercentile(eosVals, 50.0))
+            .put("p95EosToFirstAudioMs", computePercentile(eosVals, 95.0))
             .put("averageStageDurationsMs", avgStages)
+            .put("medianStageDurationsMs", medianStages)
+            .put("p95StageDurationsMs", p95Stages)
             .put("lastTurn", last?.let { JSONObject(it.toJson()) } ?: JSONObject.NULL)
             .toString()
+    }
+
+    companion object {
+        fun computePercentile(values: List<Double>, percentile: Double): Double {
+            val sorted = values.filter { it.isFinite() && it >= 0.0 }.sorted()
+            if (sorted.isEmpty()) return 0.0
+            if (sorted.size == 1) return sorted[0]
+            val p = percentile.coerceIn(0.0, 100.0) / 100.0
+            val idx = p * (sorted.size - 1)
+            val lo = kotlin.math.floor(idx).toInt()
+            val hi = kotlin.math.ceil(idx).toInt()
+            if (lo == hi) return sorted[lo]
+            val weight = idx - lo
+            return sorted[lo] * (1.0 - weight) + sorted[hi] * weight
+        }
     }
 }
