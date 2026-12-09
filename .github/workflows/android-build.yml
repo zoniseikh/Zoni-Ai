@@ -82,14 +82,14 @@ jobs:
       - name: Run Android Unit Tests
         run: |
           set +e
-          ./android/gradlew -p android --no-daemon :app:testDebugUnitTest --stacktrace
+          ./android/gradlew -p android --no-daemon --console=plain :app:testDebugUnitTest
           TEST_EXIT=$?
           if [ "$TEST_EXIT" -ne 0 ]; then
             echo "=== Android Unit Test Failure Summary ==="
             for xml in android/app/build/test-results/testDebugUnitTest/*.xml; do
               if [ -f "$xml" ] && grep -qE "<failure|<error" "$xml"; then
                 echo "--- $xml ---"
-                cat "$xml"
+                grep -E "<testcase|<failure|<error" "$xml" || true
               fi
             done
           fi

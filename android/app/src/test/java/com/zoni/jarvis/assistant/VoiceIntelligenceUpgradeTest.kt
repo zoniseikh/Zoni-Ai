@@ -66,21 +66,21 @@ class VoiceIntelligenceUpgradeTest {
     fun nearFieldVoiceGateSuppressesSilenceEchoAndEchoTailWhileFlushingPreRoll() {
         val gate = NearFieldVoiceGate(echoTailHoldoverMs = 260L)
         val highPass = SpeechHighPassFilter()
-        val silenceBytes = ByteArray(1600) // 50ms at 16kHz
+        val silenceBytes = ByteArray(960) // 30ms at 16kHz
         val speechShorts = synthesizeVoiceShorts(50, 140.0, 500.0, 1420.0, 2500.0, 0.28)
         val speechBytes = shortsToPcm16Le(speechShorts)
         highPass.processPcm16LeInPlace(speechBytes, speechBytes.size)
 
-        // 1. Silence frames are buffered in pre-roll and NOT transmitted
-        for (i in 0 until 8) {
-            val d = gate.processPcm16LeFrame(silenceBytes, silenceBytes.size, 50L, false)
+        // 1. Silence frames are buffered in pre-roll and NOT transmitted (cap = 10 x 30ms = 300ms)
+        for (i in 0 until 12) {
+            val d = gate.processPcm16LeFrame(silenceBytes, silenceBytes.size, 30L, false)
             assertFalse(d.shouldTransmitCurrentFrame)
         }
 
-        // 2. Speech onset flushes 6 x 50ms = 300ms pre-roll and transmits active frame
+        // 2. Speech onset flushes 10 x 30ms = 300ms pre-roll and transmits active frame
         val onset = gate.processPcm16LeFrame(speechBytes, speechBytes.size, 50L, false)
         assertTrue(onset.shouldTransmitCurrentFrame)
-        assertEquals(6, onset.preRollFramesToFlush.size)
+        assertEquals(10, onset.preRollFramesToFlush.size)
 
         // 3. Playback echo & 260ms tail suppressed completely
         for (i in 0 until 6) {
