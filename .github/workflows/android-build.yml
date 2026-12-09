@@ -69,7 +69,15 @@ jobs:
           ./android/gradlew -p android --version
 
       - name: Compile Android Kotlin Sources
-        run: ./android/gradlew -p android --no-daemon :app:compileDebugKotlin --stacktrace
+        run: |
+          set +e
+          ./android/gradlew -p android --no-daemon --console=plain :app:compileDebugKotlin 2>&1 | tee /tmp/kotlin-compile.log
+          COMPILE_EXIT=${PIPESTATUS[0]}
+          if [ "$COMPILE_EXIT" -ne 0 ]; then
+            echo "=== Kotlin Compiler Error Summary ==="
+            grep -E '^e: |FAILURE:|What went wrong:' /tmp/kotlin-compile.log || true
+          fi
+          exit "$COMPILE_EXIT"
 
       - name: Run Android Unit Tests
         run: |

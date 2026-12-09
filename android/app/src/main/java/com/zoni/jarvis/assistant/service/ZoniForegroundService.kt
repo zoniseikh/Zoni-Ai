@@ -931,8 +931,8 @@ class ZoniForegroundService : Service() {
         }
 
         cancelConnectTimeout()
-        // Explicit single-owner microphone handoff: guarantee wake-word recognizer is fully stopped first
-        wakeWordEngine?.stopListening()
+        // Explicit single-owner microphone handoff: guarantee wake-word recognizer is fully paused first
+        wakeWordEngine?.pauseForConversation()
         syncSpeechGateFromPreferences()
         speechGate.resetFrameCounters()
         speechGate.evaluateTimers()

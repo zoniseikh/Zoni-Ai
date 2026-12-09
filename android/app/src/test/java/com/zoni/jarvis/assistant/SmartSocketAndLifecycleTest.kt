@@ -19,6 +19,8 @@ import org.junit.Test
 
 class SmartSocketAndLifecycleTest {
 
+    private val dispatcher = CommandDispatcher()
+
     @Test
     fun smartSocketParser_handlesBengaliEnglishHindiAndRoomTargets() {
         val bnOn = SmartSocketCommandParser.parse("আমার ঘরের লাইট অন করো")
@@ -71,11 +73,11 @@ class SmartSocketAndLifecycleTest {
         assertNull(SmartSocketCommandParser.parse("Turn off phone torch"))
         assertNull(SmartSocketCommandParser.parse("লাইট অন করো"))
 
-        val flashlightCmd = CommandDispatcher.parse("ফোনের ফ্ল্যাশলাইট অন করো")
+        val flashlightCmd = dispatcher.parseCommand("ফোনের ফ্ল্যাশলাইট অন করো")
         assertTrue(flashlightCmd is VoiceCommand.ToggleFlashlight)
         assertTrue((flashlightCmd as VoiceCommand.ToggleFlashlight).enable)
 
-        val roomLightCmd = CommandDispatcher.parse("আমার ঘরের লাইট অন করো")
+        val roomLightCmd = dispatcher.parseCommand("আমার ঘরের লাইট অন করো")
         assertTrue(roomLightCmd is VoiceCommand.ControlSmartSocket)
         val socketCmd = roomLightCmd as VoiceCommand.ControlSmartSocket
         assertEquals("on", socketCmd.action)
